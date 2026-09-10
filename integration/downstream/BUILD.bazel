@@ -1,2 +1,2 @@
 load("@rules_lean//lean:defs.bzl", "lean_test")
-lean_test(name = "public_api_test", srcs = ["PublicApiTest.lean"], deps = ["@process-lean//:process"])
+lean_test(name = "public_api_test", srcs = ["PublicApiTest.lean"], deps = ["@lean-process//:process"])

@@ -1,14 +1,14 @@
-"""Standalone consumer fixture for Lentil's dependency-mode contract."""
+"""Standalone consumer fixture for the Process library."""
 
 module(
-    name = "process-lean-downstream-test",
+    name = "lean-process-downstream-test",
     version = "0.0.0",
     bazel_compatibility = [">=8.0.0"],
 )
 
-bazel_dep(name = "process-lean", version = "0.1.0")
+bazel_dep(name = "lean-process", version = "0.1.0")
 local_path_override(
-    module_name = "process-lean",
+    module_name = "lean-process",
     path = "../..",
 )
 
@@ -25,8 +25,7 @@ archive_override(
     ],
 )
 
-# The fixture owns its toolchain. Lentil's dev-only toolchain must not leak into
-# dependency mode or constrain a downstream application's Lean setup.
+# The fixture owns its toolchain independently of the library's development setup.
 lean = use_extension(
     "@rules_lean//lean:extensions.bzl",
     "lean",

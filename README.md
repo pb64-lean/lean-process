@@ -1,4 +1,4 @@
-# process-lean
+# lean-process
 
 Managed child processes and Linux process-group custody, with bounded supervisor
 control and explicit cleanup ownership. This experimental service-component
@@ -89,7 +89,7 @@ lake build managed_process_test guard_client_test
 Requires Bazel 8.5 and Nix. The root owns a pinned Lean toolchain; consumers select
 their own toolchain. The downstream fixture demonstrates consumer configuration.
 
-Use `@process-lean//:process` for the facade, or granular targets under
+Use `@lean-process//:process` for the facade, or granular targets under
 `//lean/Process` and `//lean/ProcessGuard`. A sibling checkout can be selected with
 a consumer-owned `local_path_override`.
 

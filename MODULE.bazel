@@ -1,7 +1,7 @@
 """Bazel module definition for the Process Lean 4 library."""
 
 module(
-    name = "process-lean",
+    name = "lean-process",
     version = "0.1.0",
     compatibility_level = 1,
     bazel_compatibility = [">=8.0.0"],

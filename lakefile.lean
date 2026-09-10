@@ -1,7 +1,7 @@
 import Lake
 open Lake DSL
 
-package «process-lean» where
+package «lean-process» where
   version := v!"0.1.0"
   description := "Managed Linux processes and pidfd-backed guard ownership"
   license := "Apache-2.0"
