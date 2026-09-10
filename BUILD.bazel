@@ -1,0 +1,9 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["MODULE.bazel", "MODULE.bazel.lock", "lean-toolchain"])
+config_setting(name = "linux", constraint_values = ["@platforms//os:linux"])
+config_setting(name = "macos", constraint_values = ["@platforms//os:macos"])
+alias(name = "process", actual = "//lean:process")
+alias(name = "process_guard", actual = "//lean:process_guard")
+alias(name = "managed_process", actual = "//lean/Process:managed")
+alias(name = "guard_client", actual = "//lean/Process:guard_client")

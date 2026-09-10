@@ -1,0 +1,129 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_lean//lean:defs.bzl", "lean_test")
+load("@rules_python//python:defs.bzl", "py_test")
+package(default_visibility = ["//visibility:public"])
+
+lean_test(
+    name = "cancellation_test",
+    srcs = ["Cancellation.lean"],
+    strip_module_prefix = "lean",
+    deps = ["//lean/Process:cancellation"],
+)
+
+lean_test(
+    name = "pure_test",
+    srcs = ["Pure.lean"],
+    data = ["//lean/native:posix_extern_abi_compile"],
+    deps = ["//lean/ProcessGuard:core"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "child_host_ready_test",
+    srcs = ["ChildHostReady.lean"],
+    deps = ["//lean/ProcessGuard:runtime"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
+    name = "socket_pair_custody_test",
+    srcs = ["SocketPairCustody.lean"],
+    deps = ["//lean/ProcessGuard:runtime"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
+    name = "posix_descriptor_files_test",
+    srcs = ["PosixDescriptorFiles.lean"],
+    deps = ["//lean/ProcessGuard:runtime"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
+    name = "posix_evidence_primitives_test",
+    srcs = ["PosixEvidencePrimitives.lean"],
+    deps = ["//lean/ProcessGuard:runtime"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "process_guard_integration_test",
+    size = "small",
+    srcs = ["process_guard_integration_test.py"],
+    data = ["//:process_guard"],
+    legacy_create_init = 0,
+    python_version = "PY3",
+    tags = ["exclusive"],
+    target_compatible_with = select({
+        "//:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "process_guard_pidfd_test",
+    size = "small",
+    srcs = [
+        "process_guard_integration_test.py",
+        "process_guard_pidfd_test.py",
+    ],
+    main = "process_guard_pidfd_test.py",
+    data = ["//:process_guard"],
+    legacy_create_init = 0,
+    python_version = "PY3",
+    tags = ["exclusive"],
+    target_compatible_with = select({
+        "//:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+cc_binary(
+    name = "reference_process_guard",
+    testonly = True,
+    srcs = ["reference/process_guard.c"],
+    copts = [
+        "-std=c17",
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+        "-pedantic",
+    ],
+    target_compatible_with = select({
+        "//:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "process_guard_differential_test",
+    size = "small",
+    srcs = ["process_guard_differential_test.py"],
+    data = [
+        ":reference_process_guard",
+        "//:process_guard",
+    ],
+    legacy_create_init = 0,
+    python_version = "PY3",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)

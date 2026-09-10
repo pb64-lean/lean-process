@@ -1,0 +1,86 @@
+load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library")
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "cancellation",
+    srcs = ["Cancellation.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "guarded_group",
+    srcs = ["Model/GuardedGroup.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "managed_model",
+    srcs = ["Model/Managed.lean"],
+    strip_module_prefix = "lean",
+)
+
+# Pin ownership theorem statements and axiom closure independently of runtime tests.
+lean_assurance_test(
+    name = "ownership_assurance",
+    deps = [":guarded_group", ":managed_model"],
+    policy_mode = "exact",
+    module_prefixes = ["Process.Model.GuardedGroup", "Process.Model.Managed"],
+    unaudited_module_prefixes = [],
+    principal_theorems = [
+        "Process.Model.Managed.State.gate_release_invariant",
+        "Process.Model.Managed.State.completion_invariant",
+        "Process.Model.Managed.uncertainty_is_monotone",
+        "Process.Model.GuardedGroup.tentative_cannot_release",
+        "Process.Model.GuardedGroup.abort_never_enables_signaling",
+    ],
+    principal_theorem_types = {
+        "Process.Model.Managed.State.gate_release_invariant": "∀ state : Process.Model.Managed.State, state.GateReleaseInvariant",
+        "Process.Model.Managed.State.completion_invariant": "∀ state : Process.Model.Managed.State, state.CompletionInvariant",
+        "Process.Model.Managed.uncertainty_is_monotone": "∀ (state : Process.Model.Managed.State) (command : Process.Model.Managed.Command), state.uncertain = true → (Process.Model.Managed.step state command).state.uncertain = true",
+        "Process.Model.GuardedGroup.tentative_cannot_release": "let result := Process.Model.GuardedGroup.acknowledgeRelease Process.Model.GuardedGroup.State.tentative; result.decision = .forbiddenBeforeConfirm ∧ result.state.phase = .tentative ∧ result.state.signalingAllowed = false",
+        "Process.Model.GuardedGroup.abort_never_enables_signaling": "let result := Process.Model.GuardedGroup.acknowledgeAbort Process.Model.GuardedGroup.State.tentative; result.decision = .aborted ∧ result.state.phase = .closed ∧ result.state.signalingAllowed = false",
+    },
+    allowed_axioms = ["propext", "Classical.choice", "Quot.sound"],
+    expected_unsafe_constants = [],
+    expected_partial_definitions = [],
+    expected_opaque_constants = [],
+    expected_implemented_by = {},
+    expected_extern_declarations = {},
+    expected_native_targets = [],
+)
+
+lean_library(
+    name = "guard_client",
+    srcs = ["Guard/Client.lean"],
+    deps = ["//lean/ProcessGuard:runtime", ":cancellation"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_library(
+    name = "guard_registration",
+    srcs = ["Guard/Registration.lean"],
+    deps = [":guard_client", ":guarded_group"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_library(
+    name = "managed",
+    srcs = ["Managed.lean"],
+    deps = [":guard_registration", ":managed_model", "//lean/ProcessGuard:runtime"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)

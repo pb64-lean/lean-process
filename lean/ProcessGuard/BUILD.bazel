@@ -1,0 +1,38 @@
+load("@rules_lean//lean:defs.bzl", "lean_library")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "core",
+    srcs = [
+        "Constants.lean",
+        "Model.lean",
+        "Options.lean",
+        "Protocol.lean",
+        "Registry.lean",
+        "SupervisorInvariants.lean",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "runtime",
+    srcs = [
+        "App.lean",
+        "ChildHost.lean",
+        "Credentials.lean",
+        "Posix.lean",
+        "Signals.lean",
+        "Supervisor.lean",
+    ],
+    deps = [
+        ":core",
+        "//lean/ProcessGuard/Posix:bindings",
+    ],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)

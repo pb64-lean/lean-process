@@ -1,0 +1,25 @@
+name: ci
+
+# Hermetic Bazel tests on the self-hosted NixOS runners.
+# NEVER add pull_request here: these jobs run on self-hosted runners.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "41 5 * * 1"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    uses: pb64-lean/.github/.github/workflows/bazel-ci.yml@main
+
+  downstream:
+    uses: pb64-lean/.github/.github/workflows/integration.yml@main
+    with:
+      run: cd integration/downstream && bazel test //... --lockfile_mode=error --test_output=errors --color=yes --curses=no
+      timeout_minutes: 120

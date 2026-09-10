@@ -1,0 +1,16 @@
+load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_library")
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "process",
+    srcs = ["Process.lean"],
+    strip_module_prefix = "lean",
+    deps = ["//lean/Process:managed"],
+)
+
+lean_binary(
+    name = "process_guard",
+    srcs = ["ProcessGuard.lean"],
+    strip_module_prefix = "lean",
+    deps = ["//lean/ProcessGuard:runtime"],
+)

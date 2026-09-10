@@ -1,0 +1,19 @@
+load("@rules_lean//lean:defs.bzl", "lean_library")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "bindings",
+    srcs = [
+        "Constants.lean",
+        "Native.lean",
+        "Types.lean",
+    ],
+    deps = ["//lean/native:posix_ffi"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)

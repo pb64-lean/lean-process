@@ -1,0 +1,54 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load(":defs.bzl", "lean_generated_c_file", "lean_runtime_headers")
+package(default_visibility = ["//visibility:public"])
+
+lean_runtime_headers(
+    name = "lean_runtime_headers",
+)
+
+cc_library(
+    name = "posix_ffi",
+    srcs = ["process_guard_posix.c"],
+    hdrs = ["process_guard_posix.h"],
+    copts = [
+        "-std=c17",
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+        "-Wmissing-prototypes",
+        "-pedantic",
+        "-Wstrict-prototypes",
+    ] + select({
+        "//:macos": ["-mmacosx-version-min=13.0"],
+        "//conditions:default": [],
+    }),
+    deps = [":lean_runtime_headers"],
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_generated_c_file(
+    name = "posix_native_generated_c",
+    dep = "//lean/ProcessGuard/Posix:bindings",
+    module_suffix = "/ProcessGuard/Posix/Native.c",
+)
+
+cc_library(
+    name = "posix_extern_abi_compile",
+    srcs = [":posix_native_generated_c"],
+    additional_compiler_inputs = ["process_guard_posix.h"],
+    copts = [
+        "-include",
+        "$(location process_guard_posix.h)",
+        "-Werror",
+    ],
+    deps = [":lean_runtime_headers"],
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)

@@ -1,0 +1,55 @@
+load("@rules_lean//lean:defs.bzl", "lean_test")
+package(default_visibility = ["//visibility:public"])
+
+lean_test(
+    name = "guarded_process_group_test",
+    srcs = ["GuardedGroup.lean"],
+    deps = ["//lean/Process:guarded_group"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "managed_process_model_test",
+    srcs = ["ManagedModel.lean"],
+    deps = ["//lean/Process:managed_model"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "guard_client_test",
+    srcs = ["GuardClient.lean"],
+    deps = ["//lean/Process:guard_client"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
+    name = "guard_registration_test",
+    srcs = ["GuardRegistration.lean"],
+    deps = ["//lean/Process:guard_registration"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
+    name = "managed_process_test",
+    srcs = ["Managed.lean"],
+    deps = [
+        "//lean/Process:managed",
+        "//lean/ProcessGuard:runtime",
+    ],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
