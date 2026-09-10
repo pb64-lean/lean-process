@@ -1,9 +1,13 @@
-import ProcessGuard.Posix
-import ProcessGuard.Protocol
-import Process.Cancellation
-import Std.Async.Timer
-import Std.Sync.CancellationToken
-import Std.Sync.Mutex
+module
+
+public import ProcessGuard.Posix
+public import ProcessGuard.Protocol
+public import Process.Cancellation
+public import Std.Async.Timer
+public import Std.Sync.CancellationToken
+public import Std.Sync.Mutex
+
+public section
 
 /-!
 # Process-guard control client

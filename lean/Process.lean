@@ -1,4 +1,9 @@
-import Process.Managed
+module
+
+public import Process.Managed
+import all Process.Managed
+
+public section
 
 /-! Managed child processes with explicit ownership and process-group custody. -/
 namespace Process

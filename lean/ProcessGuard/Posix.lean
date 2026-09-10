@@ -1,8 +1,12 @@
-import ProcessGuard.Constants
-import ProcessGuard.Posix.Constants
-import ProcessGuard.Posix.Native
-import ProcessGuard.Signals
-import Std.Internal.UV.System
+module
+
+public import ProcessGuard.Constants
+public import ProcessGuard.Posix.Constants
+public import ProcessGuard.Posix.Native
+public import ProcessGuard.Signals
+public import Std.Internal.UV.System
+
+public section
 
 /-!
 # Lean-owned POSIX process-guard policy

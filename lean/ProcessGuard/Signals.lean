@@ -1,6 +1,10 @@
-import ProcessGuard.Posix.Constants
-import ProcessGuard.Posix.Types
-import Std.Async.Signal
+module
+
+public import ProcessGuard.Posix.Constants
+public import ProcessGuard.Posix.Types
+public import Std.Async.Signal
+
+public section
 
 /-!
 # Termination-signal observation
@@ -21,7 +25,7 @@ private structure InstalledSignals where
   waiters : Array Signal.Waiter
   tasks : Array (AsyncTask Unit)
 
-initialize installedSignals : IO.Ref (Option InstalledSignals) ← IO.mkRef none
+private initialize installedSignals : IO.Ref (Option InstalledSignals) ← IO.mkRef none
 
 private def errnoOfIOError : IO.Error → Errno
   | .alreadyExists _ code _

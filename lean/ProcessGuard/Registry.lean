@@ -1,4 +1,8 @@
-import ProcessGuard.Model
+module
+
+public import ProcessGuard.Model
+
+public section
 
 /-! A bounded registry of exact, pidfd-backed process-group identities. -/
 
@@ -40,6 +44,9 @@ namespace GroupRegistry
 
 def empty : GroupRegistry := .mk [] .nil .nil (Nat.zero_le _)
 
+@[simp] theorem empty_values : empty.values = [] := by
+  simp [empty]
+
 instance : EmptyCollection GroupRegistry := ⟨empty⟩
 
 instance : BEq GroupRegistry where
@@ -74,7 +81,7 @@ def confirmed (registry : GroupRegistry) : Array BoundProcessGroup :=
   (registry.values.filter fun entry => entry.phase == .confirmed).toArray
 
 /-- The proposition used by supervisor ownership state to exclude its groups. -/
-def ExcludesPgid (registry : GroupRegistry) (pgid : UInt32) : Prop :=
+@[expose] def ExcludesPgid (registry : GroupRegistry) (pgid : UInt32) : Prop :=
   ∀ entry, entry ∈ registry.values → entry.processGroup.value ≠ pgid
 
 theorem token_pairwise (registry : GroupRegistry) :
@@ -181,6 +188,44 @@ def remove (registry : GroupRegistry) (token : RegistrationToken) :
         (registry.groupsUnique.filter keep)
         (Nat.le_trans (List.length_filter_le keep registry.values)
           registry.withinCapacity))
+
+/-- Successful insertion appends exactly the new identity. -/
+theorem add_values (registry next : GroupRegistry) (entry : BoundProcessGroup)
+    (success : registry.add entry = .ok next) :
+    next.values = registry.values ++ [entry] := by
+  unfold add at success
+  split at success <;> try contradiction
+  split at success <;> try contradiction
+  split at success <;> try contradiction
+  cases success
+  rfl
+
+/-- Confirmation preserves every property of retained registration tokens. -/
+theorem confirm_preserves_token_property
+    (registry next : GroupRegistry) (token : RegistrationToken)
+    (property : RegistrationToken → Prop)
+    (holds : ∀ entry, entry ∈ registry.values → property entry.token)
+    (success : registry.confirm token = .ok next) :
+    ∀ entry, entry ∈ next.values → property entry.token := by
+  intro entry member
+  unfold confirm at success
+  split at success <;> try contradiction
+  cases success
+  simp only [List.mem_map] at member
+  obtain ⟨previous, previousMember, equal⟩ := member
+  subst entry
+  simpa using holds previous previousMember
+
+/-- Removal retains only entries already present in the registry. -/
+theorem remove_mem
+    (registry next : GroupRegistry) (token : RegistrationToken)
+    (removedEntry entry : BoundProcessGroup)
+    (success : registry.remove token = .ok (removedEntry, next))
+    (member : entry ∈ next.values) : entry ∈ registry.values := by
+  unfold remove at success
+  split at success <;> try contradiction
+  cases success
+  exact (List.mem_filter.mp member).1
 
 /-- Adding an allowed group preserves exclusion of a protected process group. -/
 theorem add_preserves_exclusion

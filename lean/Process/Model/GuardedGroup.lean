@@ -1,3 +1,7 @@
+module
+
+public section
+
 /-!
 # Staged guard-owned process-group custody
 

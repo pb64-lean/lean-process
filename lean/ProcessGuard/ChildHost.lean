@@ -1,6 +1,10 @@
-import ProcessGuard.Constants
-import ProcessGuard.Model
-import ProcessGuard.Posix
+module
+
+public import ProcessGuard.Constants
+public import ProcessGuard.Model
+public import ProcessGuard.Posix
+
+public section
 
 /-!
 # Managed-child host

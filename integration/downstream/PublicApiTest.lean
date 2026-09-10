@@ -1,4 +1,8 @@
-import Process
+module
+
+public import Process
+
+public section
 
 #check Process.Spec
 #check Process.Launcher

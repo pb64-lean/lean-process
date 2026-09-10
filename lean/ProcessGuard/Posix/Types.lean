@@ -1,3 +1,7 @@
+module
+
+public section
+
 /-!
 # Scalar types at the POSIX boundary
 

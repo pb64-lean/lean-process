@@ -1,3 +1,7 @@
+module
+
+public section
+
 /-!
 # POSIX constants for the supported process-guard platforms
 

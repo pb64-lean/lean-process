@@ -1,4 +1,8 @@
-import ProcessGuard.Options
+module
+
+public import ProcessGuard.Options
+
+public section
 
 /-! Pure control-protocol parsing, rendering, and incremental line framing. -/
 

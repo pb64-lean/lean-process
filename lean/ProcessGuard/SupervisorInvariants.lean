@@ -1,4 +1,8 @@
-import ProcessGuard.Registry
+module
+
+public import ProcessGuard.Registry
+
+public section
 
 /-!
 Proof-bearing state used by the production supervisor.
@@ -35,10 +39,10 @@ def empty (guardPgid daemonPgid : UInt32) : OwnedGroups :=
   .mk guardPgid daemonPgid .empty
     (by
       intro group member
-      cases member)
+      simp at member)
     (by
       intro group member
-      cases member)
+      simp at member)
 
 def containsToken (groups : OwnedGroups) (token : RegistrationToken) : Bool :=
   groups.registry.containsToken token
@@ -166,12 +170,7 @@ theorem register_values
   split at success <;> try contradiction
   rename_i registry added
   cases success
-  unfold GroupRegistry.add at added
-  split at added <;> try contradiction
-  split at added <;> try contradiction
-  split at added <;> try contradiction
-  cases added
-  rfl
+  exact GroupRegistry.add_values _ _ _ added
 
 /-- Confirmation preserves every proposition which depends only on a token. -/
 theorem confirm_preserves_token_property
@@ -185,13 +184,8 @@ theorem confirm_preserves_token_property
   split at success <;> try contradiction
   rename_i registry confirmed
   cases success
-  unfold GroupRegistry.confirm at confirmed
-  split at confirmed <;> try contradiction
-  cases confirmed
-  simp only [List.mem_map] at member
-  obtain ⟨previous, previousMember, equal⟩ := member
-  subst entry
-  simpa using holds previous previousMember
+  exact GroupRegistry.confirm_preserves_token_property
+    _ _ _ property holds confirmed entry member
 
 /-- Removal preserves every proposition which holds of all retained tokens. -/
 theorem remove_preserves_token_property
@@ -206,10 +200,7 @@ theorem remove_preserves_token_property
   split at success <;> try contradiction
   rename_i exactEntry registry removed
   cases success
-  unfold GroupRegistry.remove at removed
-  split at removed <;> try contradiction
-  cases removed
-  exact holds entry (List.mem_filter.mp member).1
+  exact holds entry (GroupRegistry.remove_mem _ _ _ _ _ removed member)
 
 theorem register_preserves_daemon_pgid
     (groups next : OwnedGroups) (entry : BoundProcessGroup)
@@ -247,23 +238,13 @@ private theorem registrationToken_toNat_of_created
     (value : Nat) (token : RegistrationToken)
     (created : RegistrationToken.ofNat? value = some token) :
     token.toNat = value := by
-  unfold RegistrationToken.ofNat? at created
-  split at created <;> try contradiction
-  rename_i bounds
-  cases created
-  simp only [RegistrationToken.toNat, UInt32.ofNat, UInt32.toNat,
-    BitVec.ofNat, BitVec.toNat, Fin.Internal.ofNat]
-  rw [Nat.mod_eq_of_lt]
-  simp [intMax] at bounds
-  omega
+  exact RegistrationToken.toNat_of_created value token created
 
 private theorem registrationToken_value_le_intMax
     (value : Nat) (token : RegistrationToken)
     (created : RegistrationToken.ofNat? value = some token) :
     value ≤ intMax := by
-  unfold RegistrationToken.ofNat? at created
-  split at created <;> try contradiction
-  omega
+  exact (RegistrationToken.bounds_of_created value token created).2
 
 inductive RegistrationInventoryError where
   | tokenExhausted
@@ -296,7 +277,7 @@ def empty (guardPgid daemonPid : UInt32) : RegistrationInventory daemonPid :=
   .mk (.empty guardPgid daemonPid) 1 rfl (by omega) (by simp [intMax])
     (by
       intro entry member
-      cases member)
+      simp [OwnedGroups.empty] at member)
 
 def containsToken
     (inventory : RegistrationInventory daemonPid)
@@ -499,11 +480,8 @@ theorem register_fails_when_frontier_exhausted
     inventory.register group leaderHandle = .error .tokenExhausted := by
   have noToken :
       RegistrationToken.ofNat? inventory.nextRegistrationToken = none := by
-    unfold RegistrationToken.ofNat?
-    split
-    · rename_i inRange
-      omega
-    · rfl
+    apply (RegistrationToken.ofNat?_eq_none_iff _).mpr
+    omega
   unfold register nextToken?
   split
   · rfl
@@ -523,12 +501,10 @@ theorem maximum_registration_exhausts_frontier
   have frontier : next.nextRegistrationToken = intMax + 1 := by omega
   constructor
   · exact frontier
-  · unfold nextToken? RegistrationToken.ofNat?
+  · unfold nextToken?
+    apply (RegistrationToken.ofNat?_eq_none_iff _).mpr
     rw [frontier]
-    split
-    · rename_i inRange
-      omega
-    · rfl
+    omega
 
 end RegistrationInventory
 
@@ -612,7 +588,7 @@ def deadlineMs (heartbeat : HeartbeatWindow) : UInt64 :=
   heartbeat.observedAtMs + heartbeat.timeoutMs
 
 @[simp] theorem configured_phase (steadyTimeoutMs : UInt64) :
-    (configured steadyTimeoutMs).phase = .unstarted := rfl
+    (configured steadyTimeoutMs).phase = .unstarted := by rfl
 
 /-- The machine deadline has the mathematical, non-modular value claimed. -/
 @[simp] theorem deadline_toNat (heartbeat : HeartbeatWindow) :

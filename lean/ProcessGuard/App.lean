@@ -1,6 +1,10 @@
-import ProcessGuard.ChildHost
-import ProcessGuard.Options
-import ProcessGuard.Supervisor
+module
+
+public import ProcessGuard.ChildHost
+public import ProcessGuard.Options
+public import ProcessGuard.Supervisor
+
+public section
 
 /-! Executable dispatch and user-facing command-line diagnostics. -/
 

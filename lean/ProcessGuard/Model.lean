@@ -1,4 +1,8 @@
-import ProcessGuard.Constants
+module
+
+public import ProcessGuard.Constants
+
+public section
 
 /-! Pure domain types shared by argument parsing and the native supervisor. -/
 
@@ -101,6 +105,30 @@ def ofNat? (value : Nat) : Option RegistrationToken :=
     none
 
 def toNat (token : RegistrationToken) : Nat := token.value.toNat
+
+/-- Parsing a valid registration token preserves its numeric value. -/
+theorem toNat_of_created (value : Nat) (token : RegistrationToken)
+    (created : ofNat? value = some token) : token.toNat = value := by
+  unfold ofNat? at created
+  split at created <;> try contradiction
+  rename_i bounds
+  cases created
+  simp only [toNat, UInt32.ofNat, UInt32.toNat,
+    BitVec.ofNat, BitVec.toNat, Fin.Internal.ofNat]
+  rw [Nat.mod_eq_of_lt]
+  simp [intMax] at bounds
+  omega
+
+/-- Every accepted registration number is within the protocol range. -/
+theorem bounds_of_created (value : Nat) (token : RegistrationToken)
+    (created : ofNat? value = some token) : 1 ≤ value ∧ value ≤ intMax := by
+  unfold ofNat? at created
+  split at created <;> simp_all
+
+/-- Rejection is exactly failure of the protocol's numeric bounds. -/
+theorem ofNat?_eq_none_iff (value : Nat) :
+    ofNat? value = none ↔ ¬ (1 ≤ value ∧ value ≤ intMax) := by
+  simp [ofNat?]
 
 instance : ToString RegistrationToken where
   toString token := toString token.value

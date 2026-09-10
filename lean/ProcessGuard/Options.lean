@@ -1,4 +1,8 @@
-import ProcessGuard.Model
+module
+
+public import ProcessGuard.Model
+
+public section
 
 /-! Effect-free command-line parsing for bounded supervisor configuration. -/
 

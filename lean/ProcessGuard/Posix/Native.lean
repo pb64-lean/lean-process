@@ -1,4 +1,8 @@
-import ProcessGuard.Posix.Types
+module
+
+public import ProcessGuard.Posix.Types
+
+public section
 
 /-!
 # Raw POSIX bindings

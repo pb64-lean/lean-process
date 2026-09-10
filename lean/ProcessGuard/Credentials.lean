@@ -1,5 +1,9 @@
-import ProcessGuard.Constants
-import ProcessGuard.Posix
+module
+
+public import ProcessGuard.Constants
+public import ProcessGuard.Posix
+
+public section
 
 /-!
 # Bootstrap materialization and generation-resource release

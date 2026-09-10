@@ -1,4 +1,8 @@
-import ProcessGuard.App
+module
+
+public import ProcessGuard.App
+
+public section
 
 /-! The entrypoint for the process guard executable. -/
 

@@ -1,6 +1,11 @@
-import Process.Model.GuardedGroup
-import Process.Guard.Client
-import Std.Sync.Mutex
+module
+
+public import Process.Model.GuardedGroup
+import all Process.Model.GuardedGroup
+public import Process.Guard.Client
+public import Std.Sync.Mutex
+
+public section
 
 /-!
 # Staged guarded process-group registrar

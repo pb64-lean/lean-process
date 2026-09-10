@@ -1,9 +1,15 @@
-import Process.Model.Managed
-import Process.Guard.Registration
-import ProcessGuard.ChildHost
-import ProcessGuard.Posix
-import Std.Internal.UV.System
-import Std.Sync.Mutex
+module
+
+public import Process.Model.Managed
+import all Process.Model.Managed
+import all Process.Model.GuardedGroup
+public import Process.Guard.Registration
+public import ProcessGuard.ChildHost
+public import ProcessGuard.Posix
+public import Std.Internal.UV.System
+public import Std.Sync.Mutex
+
+public section
 
 /-!
 # Managed child launcher

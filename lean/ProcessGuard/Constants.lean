@@ -1,3 +1,7 @@
+module
+
+@[expose] public section
+
 /-!
 Constants shared by the pure process-guard model and its native runtime.
 

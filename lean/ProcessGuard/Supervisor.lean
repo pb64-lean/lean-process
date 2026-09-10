@@ -1,8 +1,12 @@
-import ProcessGuard.Credentials
-import ProcessGuard.Posix
-import ProcessGuard.Protocol
-import ProcessGuard.Registry
-import ProcessGuard.SupervisorInvariants
+module
+
+public import ProcessGuard.Credentials
+public import ProcessGuard.Posix
+public import ProcessGuard.Protocol
+public import ProcessGuard.Registry
+public import ProcessGuard.SupervisorInvariants
+
+public section
 
 /-!
 The long-lived process supervisor.
