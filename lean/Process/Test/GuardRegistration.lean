@@ -276,6 +276,73 @@ def testThrowingObserverTerminalizesAndRetainsCustody : IO Unit := do
   await server
   closeIgnoringErrors pair.guard
 
+def testConfirmedActionSerializesRelease : IO Unit := do
+  let pair ← newPair
+  let events ← IO.mkRef #[]
+  let server ← spawnScript pair.guard events #[
+    ("REGISTER 41", "OK REGISTERED 18\n"),
+    ("CONFIRM 18", "OK\n"),
+    ("RELEASE 18", "OK 0\n")
+  ]
+  let client ← Guard.Client.Client.ofDescriptor pair.child
+  let failures ← failuresRef
+  let registration ← prepareConfirmed (registrarFrom client failures)
+  let entered ← IO.Promise.new
+  let leave ← IO.Promise.new
+  let releaseEntered ← IO.Promise.new
+  let borrowed ← IO.asTask (registration.withConfirmedCustody do
+    entered.resolve ()
+    let some () ← IO.wait leave.result? | fail "confirmed-action barrier was dropped"
+    pure 37) Task.Priority.dedicated
+  let some () ← IO.wait entered.result? | fail "confirmed action did not enter"
+  let retiring ← IO.asTask (do
+    releaseEntered.resolve ()
+    registration.proveAbsent) Task.Priority.dedicated
+  let some () ← IO.wait releaseEntered.result? | fail "release did not start"
+  try
+    IO.sleep 25
+    expect (!(← IO.hasFinished retiring)) "RELEASE passed an active confirmed-custody action"
+    expectEq (← events.get).size 2 "active gate action allowed a release request"
+    leave.resolve ()
+    expectEq (← await borrowed) (.ok 37) "confirmed action changed its result"
+    expectEq (← await retiring) (.ok ()) "custody did not release after the action"
+    let invoked ← IO.mkRef false
+    match ← registration.withConfirmedCustody (invoked.set true) with
+    | .error (.alreadyReleased group) => expectEq group processGroup41 "closed action changed identity"
+    | .error error => fail s!"closed action changed error: {repr error}"
+    | .ok () => fail "closed custody ran an action"
+    expect (!(← invoked.get)) "closed custody invoked the gate action"
+    await server
+  finally
+    leave.resolve ()
+    discard <| IO.wait borrowed
+    discard <| IO.wait retiring
+    discard <| client.close
+    closeIgnoringErrors pair.guard
+
+def testConfirmedActionExceptionUnlocks : IO Unit := do
+  let pair ← newPair
+  let events ← IO.mkRef #[]
+  let server ← spawnScript pair.guard events #[
+    ("REGISTER 41", "OK REGISTERED 19\n"),
+    ("CONFIRM 19", "OK\n"),
+    ("RELEASE 19", "OK 0\n")
+  ]
+  let client ← Guard.Client.Client.ofDescriptor pair.child
+  let failures ← failuresRef
+  let registration ← prepareConfirmed (registrarFrom client failures)
+  let threw ← try
+    discard <| registration.withConfirmedCustody (fail (α := Unit) "injected gate write failure")
+    pure false
+  catch _ => pure true
+  expect threw "confirmed action swallowed its IO exception"
+  expectEq (← registration.withConfirmedCustody (pure 41)) (.ok 41)
+    "failed gate write did not release the custody lock"
+  expectEq (← registration.proveAbsent) (.ok ()) "failed action erased retirement authority"
+  await server
+  discard <| client.close
+  closeIgnoringErrors pair.guard
+
 end Process.Test.GuardRegistration
 
 def main : IO Unit := do
@@ -285,4 +352,6 @@ def main : IO Unit := do
   Process.Test.GuardRegistration.testConfirmationAmbiguityRetainsTentativeCustody
   Process.Test.GuardRegistration.testReleaseDoesNotReenterObserverAfterGuardRemoval
   Process.Test.GuardRegistration.testThrowingObserverTerminalizesAndRetainsCustody
+  Process.Test.GuardRegistration.testConfirmedActionSerializesRelease
+  Process.Test.GuardRegistration.testConfirmedActionExceptionUnlocks
   IO.println "Process staged guarded terminal registrar tests passed"

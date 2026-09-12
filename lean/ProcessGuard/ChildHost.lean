@@ -3,6 +3,7 @@ module
 public import ProcessGuard.Constants
 public import ProcessGuard.Model
 public import ProcessGuard.Posix
+public import Process.Effect
 
 public section
 
@@ -65,17 +66,43 @@ private def finishReadyTemporary
       | .error error => pure (.error error)
       | .ok () => pure (.ok identity)
 
-private partial def removeReadyTemporary
+namespace ReadyRetryEffects
+
+open Process.Effect Posix
+
+inductive Operation : Type → Type where
+  | unlink (directory : Fd) (name : String) : Operation (SysResult Unit)
+  | read (descriptor : Fd) (maximum : UInt32) : Operation (SysResult ByteArray)
+
+def invoke : {α : Type} → Operation α → IO α
+  | _, .unlink directory name => Posix.unlinkAt directory name
+  | _, .read descriptor maximum => Posix.read descriptor maximum
+
+def removeMachine (directory : Fd) (name : String) : Machine Operation Unit (SysResult Unit) where
+  step _ := .call (.unlink directory name) fun result =>
+    .done (match result with
+      | .ok () => .inl (.ok ())
+      | .error error =>
+          if error == Errno.interrupted then .inr ()
+          else if error == Errno.notFound then .inl (.ok ())
+          else .inl (.error error))
+
+def readMachine (descriptor : Fd) (expectedSize : Nat) :
+    Machine Operation ByteArray (SysResult ByteArray) where
+  step accumulator :=
+    if accumulator.size > expectedSize then .done (.inl (.error Errno.permissionDenied))
+    else .call (.read descriptor (UInt32.ofNat (expectedSize + 1 - accumulator.size))) fun result =>
+      .done (match result with
+        | .error error =>
+            if error == Errno.interrupted then .inr accumulator else .inl (.error error)
+        | .ok bytes =>
+            if bytes.isEmpty then .inl (.ok accumulator) else .inr (accumulator ++ bytes))
+
+end ReadyRetryEffects
+
+private def removeReadyTemporary
     (directory : Posix.Fd) (name : String) : IO (Posix.SysResult Unit) := do
-  match ← Posix.unlinkAt directory name with
-  | .ok () => pure (.ok ())
-  | .error error =>
-      if error == Posix.Errno.interrupted then
-        removeReadyTemporary directory name
-      else if error == Posix.Errno.notFound then
-        pure (.ok ())
-      else
-        pure (.error error)
+  return (← (ReadyRetryEffects.removeMachine directory name).interpret ReadyRetryEffects.invoke ()).val
 
 namespace PublishedReady
 
@@ -127,27 +154,12 @@ private def prepareReadyTemporary
                     | .ok () => pure (.ok identity)
   finishReadyTemporary descriptor result
 
-private partial def readReadyTemporaryBytes
+private def readReadyTemporaryBytes
     (descriptor : Posix.Fd) (expectedSize : Nat)
     (accumulator : ByteArray := ByteArray.empty) :
     IO (Posix.SysResult ByteArray) := do
-  if accumulator.size > expectedSize then
-    pure (.error Posix.Errno.permissionDenied)
-  else
-    -- Read one byte beyond the expected payload before accepting EOF.  The
-    -- fstat size check is therefore not the sole content bound.
-    let maximum := UInt32.ofNat (expectedSize + 1 - accumulator.size)
-    match ← Posix.read descriptor maximum with
-    | .error error =>
-        if error == Posix.Errno.interrupted then
-          readReadyTemporaryBytes descriptor expectedSize accumulator
-        else
-          pure (.error error)
-    | .ok bytes =>
-        if bytes.isEmpty then
-          pure (.ok accumulator)
-        else
-          readReadyTemporaryBytes descriptor expectedSize (accumulator ++ bytes)
+  return (← (ReadyRetryEffects.readMachine descriptor expectedSize).interpret
+    ReadyRetryEffects.invoke accumulator).val
 
 private def verifyReadyTemporary
     (directory : Posix.Fd) (temporary : String)
@@ -266,47 +278,57 @@ private def publishReady (path : String) (processId : Posix.Pid) :
     IO (Posix.SysResult PublishedReady) :=
   publishReadyOwnedWithHooks path processId {}
 
-private partial def awaitGateUntil (deadline : UInt64) : IO (Posix.SysResult Unit) := do
-  match ← Posix.monotonicMilliseconds with
-  | .error error => pure (.error error)
-  | .ok now =>
-      if now >= deadline then
-        pure (.error Posix.Errno.timedOut)
-      else
-        let remaining := (deadline - now).toNat
-        let waitMilliseconds := UInt32.ofNat (min remaining intMax)
-        match ← Posix.pollOne (UInt32.ofNat defaultControlFd) waitMilliseconds with
-        | .error error =>
-            if error == Posix.Errno.interrupted then
-              awaitGateUntil deadline
-            else
-              pure (.error error)
-        | .ok events =>
-            if events.error || events.invalid then
-              pure (.error Posix.Errno.brokenPipe)
-            else if events.readable || events.hangup then
-              match ← Posix.read (UInt32.ofNat defaultControlFd) 1 with
-              | .error error =>
-                  if error == Posix.Errno.interrupted then
-                    awaitGateUntil deadline
-                  else
-                    pure (.error error)
-              | .ok bytes =>
-                  match bytes.data[0]? with
-                  | none => pure (.error Posix.Errno.brokenPipe)
-                  | some byte =>
-                      if byte == childHostGateByte then
-                        pure (.ok ())
-                      else
-                        pure (.error Posix.Errno.protocol)
-            else
-              awaitGateUntil deadline
+namespace GateEffects
+
+open Process.Effect Posix
+
+inductive Operation : Type → Type where
+  | clock : Operation (SysResult UInt64)
+  | poll (milliseconds : UInt32) : Operation (SysResult PollResult)
+  | read : Operation (SysResult ByteArray)
+
+def invoke : {α : Type} → Operation α → IO α
+  | _, .clock => Posix.monotonicMilliseconds
+  | _, .poll milliseconds => Posix.pollOne (UInt32.ofNat defaultControlFd) milliseconds
+  | _, .read => Posix.read (UInt32.ofNat defaultControlFd) 1
+
+def step (timeoutMilliseconds : Nat) : Option UInt64 →
+    Program Operation (Sum (SysResult Unit) (Option UInt64))
+  | none => .call .clock fun result => .done (match result with
+      | .error error => .inl (.error error)
+      | .ok started => .inr (some (started + UInt64.ofNat timeoutMilliseconds)))
+  | some deadline => .call .clock fun result =>
+      match result with
+      | .error error => .done (.inl (.error error))
+      | .ok now =>
+          if now >= deadline then .done (.inl (.error Errno.timedOut))
+          else .call (.poll (UInt32.ofNat (min (deadline - now).toNat intMax))) fun result =>
+            match result with
+            | .error error => .done (if error == Errno.interrupted then .inr (some deadline)
+                else .inl (.error error))
+            | .ok events =>
+                if events.error || events.invalid then .done (.inl (.error Errno.brokenPipe))
+                else if events.readable || events.hangup then .call .read fun result =>
+                  .done (match result with
+                    | .error error => if error == Errno.interrupted then .inr (some deadline)
+                        else .inl (.error error)
+                    | .ok bytes => match bytes.data[0]? with
+                        | none => .inl (.error Errno.brokenPipe)
+                        | some byte => if byte == childHostGateByte then .inl (.ok ())
+                            else .inl (.error Errno.protocol))
+                else .done (.inr (some deadline))
+
+def machine (timeoutMilliseconds : Nat) : Machine Operation (Option UInt64) (SysResult Unit) :=
+  ⟨step timeoutMilliseconds⟩
+
+def checked (timeoutMilliseconds : Nat) :
+    IO {result // ∃ trace, (machine timeoutMilliseconds).Executes none trace result} :=
+  (machine timeoutMilliseconds).interpret invoke none
+
+end GateEffects
 
 private def awaitGate (timeoutMilliseconds : Nat) : IO (Posix.SysResult Unit) := do
-  match ← Posix.monotonicMilliseconds with
-  | .error error => pure (.error error)
-  | .ok started =>
-      awaitGateUntil (started + UInt64.ofNat timeoutMilliseconds)
+  return (← GateEffects.checked timeoutMilliseconds).val
 
 private def establishOwnProcessGroup (processId : Posix.Pid) :
     IO (Posix.SysResult Unit) := do
@@ -325,16 +347,66 @@ private def establishOwnProcessGroup (processId : Posix.Pid) :
 private def gateFailureCode : UInt32 :=
   UInt32.ofNat childHostGateFailureExitCode
 
-private def executeChild (command : Command) : IO UInt32 := do
-  -- Both environment names are valid constants: POSIX unsetenv cannot reject
-  -- them as empty names or names containing '='.
-  discard Posix.unsetGuardEnvironment
-  match ← Posix.execvp command.toArray with
-  | .error error =>
-      bestEffortError
-        s!"process-guard child-host: could not execute {command.executable}: {Posix.strerror error}"
-      pure 127
-  | .ok () => pure 0
+private inductive ChildHostOperation : Type → Type where
+  | umask : ChildHostOperation Unit
+  | pid : ChildHostOperation Posix.Pid
+  | establishGroup (pid : Posix.Pid) : ChildHostOperation (Posix.SysResult Unit)
+  | group : ChildHostOperation Posix.Pid
+  | publish (path : String) (pid : Posix.Pid) : ChildHostOperation (Posix.SysResult PublishedReady)
+  | gate (timeout : Nat) : ChildHostOperation (Posix.SysResult Unit)
+  | release (ready : PublishedReady) : ChildHostOperation (Posix.SysResult Unit)
+  | unsetEnvironment : ChildHostOperation (Posix.SysResult Unit)
+  | exec (command : Command) : ChildHostOperation (Posix.SysResult Unit)
+  | report (message : String) : ChildHostOperation Unit
+
+private def invokeChildHost : {α : Type} → ChildHostOperation α → IO α
+  | _, .umask => Posix.setPrivateUmask
+  | _, .pid => Posix.getpid
+  | _, .establishGroup pid => establishOwnProcessGroup pid
+  | _, .group => Posix.getpgrp
+  | _, .publish path pid => publishReady path pid
+  | _, .gate timeout => awaitGate timeout
+  | _, .release ready => ready.release
+  | _, .unsetEnvironment => Posix.unsetGuardEnvironment
+  | _, .exec command => Posix.execvp command.toArray
+  | _, .report message => bestEffortError message
+
+private def executeChildProgram (command : Command) : Process.Effect.Program ChildHostOperation UInt32 :=
+  .call .unsetEnvironment fun _ => .call (.exec command) fun result =>
+    match result with
+    | .error error => .call (.report
+        s!"process-guard child-host: could not execute {command.executable}: {Posix.strerror error}")
+        fun _ => .done 127
+    | .ok () => .done 0
+
+private def childHostProgram (options : ChildHostOptions) :
+    Process.Effect.Program ChildHostOperation UInt32 :=
+  .call .umask fun _ => .call .pid fun processId =>
+    .call (.establishGroup processId) fun result =>
+      match result with
+      | .error error => .call (.report
+          s!"process-guard child-host: could not create process group: {Posix.strerror error}")
+          fun _ => .done gateFailureCode
+      | .ok () => .call .group fun processGroup =>
+          if processGroup != processId then
+            .call (.report "process-guard child-host: process is not its group leader")
+              fun _ => .done gateFailureCode
+          else .call (.publish options.readyFile processId) fun result =>
+            match result with
+            | .error error => .call (.report
+                s!"process-guard child-host: could not publish readiness: {Posix.strerror error}")
+                fun _ => .done gateFailureCode
+            | .ok published => .call (.gate options.startupTimeoutMs) fun result =>
+                match result with
+                | .error error => .call (.release published) fun _ => .call (.report
+                    s!"process-guard child-host: startup gate failed: {Posix.strerror error}")
+                    fun _ => .done gateFailureCode
+                | .ok () => .call (.release published) fun result =>
+                    match result with
+                    | .error error => .call (.report
+                        s!"process-guard child-host: could not remove readiness: {Posix.strerror error}")
+                        fun _ => .done gateFailureCode
+                    | .ok () => executeChildProgram options.command
 
 /--
 Run child-host mode. On success `execvp` replaces this process, preserving its
@@ -342,40 +414,6 @@ PID and registered process-group identity. Setup and gate failures return 125;
 an `execvp` failure returns 127.
 -/
 def runChildHost (options : ChildHostOptions) : IO UInt32 := do
-  Posix.setPrivateUmask
-  let processId ← Posix.getpid
-
-  match ← establishOwnProcessGroup processId with
-  | .error error =>
-      bestEffortError
-        s!"process-guard child-host: could not create process group: {Posix.strerror error}"
-      pure gateFailureCode
-  | .ok () =>
-      let processGroup ← Posix.getpgrp
-      if processGroup != processId then
-        bestEffortError
-          "process-guard child-host: process is not its group leader"
-        pure gateFailureCode
-      else
-        match ← publishReady options.readyFile processId with
-        | .error error =>
-            bestEffortError
-              s!"process-guard child-host: could not publish readiness: {Posix.strerror error}"
-            pure gateFailureCode
-        | .ok published =>
-            match ← awaitGate options.startupTimeoutMs with
-            | .error error =>
-                discard <| published.release
-                bestEffortError
-                  s!"process-guard child-host: startup gate failed: {Posix.strerror error}"
-                pure gateFailureCode
-            | .ok () =>
-                match ← published.release with
-                | .error error =>
-                    bestEffortError
-                      s!"process-guard child-host: could not remove readiness: {Posix.strerror error}"
-                    pure gateFailureCode
-                | .ok () =>
-                    executeChild options.command
+  return (← (childHostProgram options).interpret invokeChildHost).val
 
 end ProcessGuard

@@ -2,7 +2,9 @@ module
 
 public import ProcessGuard.Posix
 public import ProcessGuard.Protocol
+public import ProcessGuard.Replies
 public import Process.Cancellation
+public import Process.Effect
 public import Std.Async.Timer
 public import Std.Sync.CancellationToken
 public import Std.Sync.Mutex
@@ -27,36 +29,10 @@ namespace Process.Guard.Client
 open ProcessGuard
 open ProcessGuard.Posix
 
-/-- Maximum response payload, excluding the terminating newline. -/
-def maxResponseBytes : Nat := 128
 
 /-- Default interval for renewing the steady-state process-guard lease. -/
 def defaultHeartbeatIntervalMs : Nat := 2_000
 
-inductive ResponseError where
-  | embeddedNul
-  | invalidUtf8
-  | oversized
-  | unexpected (line : String)
-  | closedByGuard
-  | invalidReadCount
-deriving BEq, DecidableEq, Repr
-
-namespace ResponseError
-
-def render : ResponseError → String
-  | .embeddedNul => "process guard response contains an embedded NUL"
-  | .invalidUtf8 => "process guard response is not valid UTF-8"
-  | .oversized => "process guard returned an oversized response"
-  | .unexpected line =>
-      "unexpected process guard response: " ++ if line.isEmpty then "<empty>" else line
-  | .closedByGuard => "process guard closed its control socket"
-  | .invalidReadCount => "process guard read returned an invalid byte count"
-
-instance : ToString ResponseError where
-  toString := render
-
-end ResponseError
 
 inductive ConfigurationError where
   | missingControlDescriptor
@@ -105,146 +81,6 @@ instance : ToString Error where
 
 end Error
 
-/-- A response frame whose size bound is true by construction. -/
-structure ResponseAccumulator where
-  private mk ::
-  bytes : ByteArray
-  private bounded : bytes.size ≤ maxResponseBytes
-
-instance : BEq ResponseAccumulator where
-  beq left right := left.bytes == right.bytes
-
-namespace ResponseAccumulator
-
-def empty : ResponseAccumulator := .mk ByteArray.empty (by decide)
-
-instance : EmptyCollection ResponseAccumulator := ⟨empty⟩
-
-def size (accumulator : ResponseAccumulator) : Nat := accumulator.bytes.size
-
-/-- Every constructible response accumulator remains inside the wire bound. -/
-theorem size_le_max (accumulator : ResponseAccumulator) :
-    accumulator.size ≤ maxResponseBytes := accumulator.bounded
-
-def push (accumulator : ResponseAccumulator) (byte : UInt8) :
-    Except ResponseError ResponseAccumulator :=
-  if room : accumulator.bytes.size < maxResponseBytes then
-    .ok (.mk (accumulator.bytes.push byte) (by
-      simpa [ByteArray.size_push] using Nat.succ_le_of_lt room))
-  else
-    .error .oversized
-
-theorem successful_push_increases_size
-    (accumulator next : ResponseAccumulator) (byte : UInt8)
-    (success : accumulator.push byte = .ok next) :
-    next.size = accumulator.size + 1 := by
-  unfold push at success
-  split at success
-  · simp only [Except.ok.injEq] at success
-    cases success
-    simp [size, ByteArray.size_push]
-  · contradiction
-
-end ResponseAccumulator
-
-inductive Reply where
-  | ok
-  | registered (token : RegistrationToken)
-  | release (alive : Bool)
-  | rejected (error : Errno)
-deriving BEq, DecidableEq, Repr
-
-private def afterAsciiPrefix (line leading : String) : String :=
-  String.ofList (line.toList.drop leading.length)
-
-private def isAsciiDigit (character : Char) : Bool :=
-  let value := character.toNat
-  48 ≤ value && value ≤ 57
-
-private def isNonzeroAsciiDigit (character : Char) : Bool :=
-  let value := character.toNat
-  49 ≤ value && value ≤ 57
-
-/-- Parse `ERROR` followed by a positive decimal errno within signed-int range. -/
-private def parseErrorNumber (text : String) : Option Errno := do
-  let first :: rest := text.toList | none
-  guard (isNonzeroAsciiDigit first && rest.all isAsciiDigit)
-  let value ← text.toNat?
-  guard (value ≤ ProcessGuard.intMax)
-  pure (UInt32.ofNat value)
-
-/-- Parse a complete response after framing removed LF and one optional final CR. -/
-def parseResponseLine (bytes : ByteArray) : Except ResponseError Reply := do
-  if bytes.findIdx? (· = 0) |>.isSome then
-    .error .embeddedNul
-  else
-    let line ← match String.fromUTF8? bytes with
-      | some line => pure line
-      | none => .error .invalidUtf8
-    if line = "OK" then
-      pure .ok
-    else if line.startsWith "OK REGISTERED " then
-      match ProcessGuard.parseRegistrationToken
-          (afterAsciiPrefix line "OK REGISTERED ") with
-      | .ok token => pure (.registered token)
-      | .error _ => .error (.unexpected line)
-    else if line = "OK 0" then
-      pure (.release false)
-    else if line = "OK 1" then
-      pure (.release true)
-    else if line.startsWith "ERROR " then
-      match parseErrorNumber (afterAsciiPrefix line "ERROR ") with
-      | some error => pure (.rejected error)
-      | none => .error (.unexpected line)
-    else
-      .error (.unexpected line)
-
-inductive FeedResult where
-  | pending (accumulator : ResponseAccumulator)
-  | complete (reply : Reply)
-  | failed (error : ResponseError)
-deriving BEq
-
-namespace ResponseAccumulator
-
-private def withoutOptionalFinalCarriageReturn (bytes : ByteArray) : ByteArray :=
-  match bytes.data.back? with
-  | some 13 => bytes.extract 0 (bytes.size - 1)
-  | _ => bytes
-
-/--
-Consume one wire byte. A single CR immediately before LF is accepted as CRLF
-framing; interior CR bytes remain part of the response and fail the grammar.
-Every byte still consumes bounded capacity, LF terminates the frame, and NUL is
-always fatal.
--/
-def feedByte (accumulator : ResponseAccumulator) (byte : UInt8) : FeedResult :=
-  if byte = 0 then
-    .failed .embeddedNul
-  else if byte = 10 then
-    match parseResponseLine (withoutOptionalFinalCarriageReturn accumulator.bytes) with
-    | .ok reply => .complete reply
-    | .error error => .failed error
-  else
-    match accumulator.push byte with
-    | .ok next => .pending next
-    | .error error => .failed error
-
-end ResponseAccumulator
-
-/-- Pure helper for a complete, exactly-one-response byte stream. -/
-def parseResponseBytes (bytes : ByteArray) : Except ResponseError Reply :=
-  let rec loop (remaining : List UInt8) (accumulator : ResponseAccumulator) :=
-    match remaining with
-    | [] => .error .closedByGuard
-    | byte :: rest =>
-        match accumulator.feedByte byte with
-        | .pending next => loop rest next
-        | .failed error => .error error
-        | .complete reply =>
-            if rest.isEmpty then .ok reply
-            else .error (.unexpected "<trailing bytes>")
-  loop bytes.toList {}
 
 inductive ChannelPhase where
   | ready
@@ -397,25 +233,168 @@ def fromInheritedStandardInput : IO (Except Error Client) := do
 def snapshot (client : Client) : IO ProtocolState :=
   client.protocol.atomically get
 
-private partial def readReply
-    (descriptor : Fd) (accumulator : ResponseAccumulator := {}) :
-    IO (Except Error Reply) := do
-  match ← Posix.read descriptor 1 with
-  | .error error =>
-      if error == Posix.Errno.interrupted then
-        readReply descriptor accumulator
-      else
-        pure (.error (.transport error))
-  | .ok bytes =>
-      if bytes.isEmpty then
-        pure (.error (.protocol .closedByGuard))
-      else if bytes.size != 1 then
-        pure (.error (.protocol .invalidReadCount))
-      else
-        match accumulator.feedByte bytes[0]! with
-        | .pending next => readReply descriptor next
-        | .complete reply => pure (.ok reply)
-        | .failed error => pure (.error (.protocol error))
+namespace ReplyEffects
+
+open Process.Effect
+
+inductive Operation : Type → Type where
+  | read (descriptor : Fd) : Operation (SysResult ByteArray)
+
+def step (descriptor : Fd) (accumulator : ResponseAccumulator) :
+    Program Operation (Sum (Except Error Reply) ResponseAccumulator) :=
+  .call (.read descriptor) fun result =>
+    match result with
+    | .error error =>
+        if error == Posix.Errno.interrupted then .done (.inr accumulator)
+        else .done (.inl (.error (.transport error)))
+    | .ok bytes =>
+        if bytes.isEmpty then .done (.inl (.error (.protocol .closedByGuard)))
+        else if bytes.size != 1 then .done (.inl (.error (.protocol .invalidReadCount)))
+        else match accumulator.feedByte bytes[0]! with
+          | .pending next => .done (.inr next)
+          | .complete reply => .done (.inl (.ok reply))
+          | .failed error => .done (.inl (.error (.protocol error)))
+
+def machine (descriptor : Fd) : Machine Operation ResponseAccumulator (Except Error Reply) :=
+  ⟨step descriptor⟩
+
+/-- Native one-byte reads, ignoring only EINTR; no other descriptor contributes bytes. -/
+inductive Reads (descriptor : Fd) : List (Event Operation) → List UInt8 → Prop where
+  | empty : Reads descriptor [] []
+  | interrupted (trace bytes) : Reads descriptor trace bytes →
+      Reads descriptor (⟨_, .read descriptor, .error Posix.Errno.interrupted⟩ :: trace) bytes
+  | byte (chunk : ByteArray) (trace bytes) : chunk.size = 1 → Reads descriptor trace bytes →
+      Reads descriptor (⟨_, .read descriptor, .ok chunk⟩ :: trace) (chunk[0]! :: bytes)
+
+theorem Reads.unique {descriptor : Fd} (left : Reads descriptor trace bytes)
+    (right : Reads descriptor trace other) :
+    bytes = other := by
+  induction left generalizing other with
+  | empty => cases right; rfl
+  | interrupted trace bytes reads ih =>
+      cases right with
+      | interrupted _ _ right => exact ih right
+  | byte chunk trace bytes size reads ih =>
+      cases right with
+      | byte _ _ _ _ right => exact congrArg (List.cons chunk[0]!) (ih right)
+
+private theorem step_success (descriptor : Fd) (accumulator : ResponseAccumulator)
+    (trace : List (Event Operation)) (reply : Reply)
+    (execution : Executes (step descriptor accumulator) trace (.inl (.ok reply))) :
+    ∃ bytes : ByteArray, bytes.size = 1 ∧
+      accumulator.feedByte bytes[0]! = .complete reply ∧
+      trace = [⟨_, .read descriptor, .ok bytes⟩] := by
+  cases execution with
+  | call execution =>
+    rename_i tail result
+    cases result with
+    | error error =>
+      dsimp only at execution
+      split at execution <;> cases execution
+    | ok bytes =>
+      dsimp only at execution
+      split at execution
+      · cases execution
+      · split at execution
+        · cases execution
+        · rename_i nonempty size
+          split at execution
+          · cases execution
+          · rename_i actual fed
+            cases execution
+            exact ⟨bytes, by simpa using size, fed, rfl⟩
+          · cases execution
+
+private theorem step_next (descriptor : Fd) (accumulator next : ResponseAccumulator)
+    (trace : List (Event Operation))
+    (execution : Executes (step descriptor accumulator) trace (.inr next)) :
+    (next = accumulator ∧ trace = [⟨_, .read descriptor, .error Posix.Errno.interrupted⟩]) ∨
+    (∃ bytes : ByteArray, bytes.size = 1 ∧
+      accumulator.feedByte bytes[0]! = .pending next ∧
+      trace = [⟨_, .read descriptor, .ok bytes⟩]) := by
+  cases execution with
+  | call execution =>
+    rename_i tail result
+    cases result with
+    | error error =>
+      dsimp only at execution
+      split at execution
+      · rename_i interrupted
+        cases execution
+        have same : error = Posix.Errno.interrupted := by simpa using interrupted
+        subst error
+        exact Or.inl ⟨rfl, rfl⟩
+      · cases execution
+    | ok bytes =>
+      dsimp only at execution
+      split at execution
+      · cases execution
+      · split at execution
+        · cases execution
+        · rename_i nonempty size
+          split at execution
+          · rename_i actual fed
+            cases execution
+            exact Or.inr ⟨bytes, by simpa using size, fed, rfl⟩
+          · cases execution
+          · cases execution
+
+/-- Every successful actual read loop decodes precisely its returned native bytes. -/
+theorem read_success_provenance (descriptor : Fd) (accumulator : ResponseAccumulator)
+    (trace : List (Event Operation)) (reply : Reply)
+    (execution : (machine descriptor).Executes accumulator trace (.ok reply)) :
+    ∃ bytes, Reads descriptor trace bytes ∧ accumulator.parse bytes = .ok reply := by
+  generalize returned : Except.ok reply = result at execution
+  induction execution with
+  | done execution =>
+      rw [← returned] at execution
+      obtain ⟨bytes, size, fed, rfl⟩ := step_success _ _ _ _ execution
+      exact ⟨[bytes[0]!], .byte bytes [] [] size .empty, by simp [ResponseAccumulator.parse, fed]⟩
+  | next execution remaining ih =>
+      obtain ⟨suffix, reads, parsed⟩ := ih returned
+      rcases step_next _ _ _ _ execution with ⟨same, rfl⟩ | ⟨bytes, size, fed, rfl⟩
+      · cases same
+        exact ⟨suffix, .interrupted _ _ reads, parsed⟩
+      · exact ⟨bytes[0]! :: suffix, .byte bytes _ _ size reads,
+          by simpa [ResponseAccumulator.parse, fed] using parsed⟩
+
+/-- FIFO-delivered bytes of a checked response determine the actual client's reply. -/
+theorem read_encoded_response (descriptor : Fd) (response : Response)
+    (encoding : Response.Encoding response) (trace : List (Event Operation)) (reply : Reply)
+    (execution : (machine descriptor).Executes ResponseAccumulator.empty trace (.ok reply))
+    (delivered : Reads descriptor trace encoding.val.toList) : reply = response.reply := by
+  obtain ⟨bytes, reads, parsed⟩ := read_success_provenance _ _ _ _ execution
+  rw [reads.unique delivered] at parsed
+  have encoded := encoding.property.2
+  change ResponseAccumulator.empty.parse encoding.val.toList = .ok response.reply at encoded
+  exact Except.ok.inj (parsed.symm.trans encoded)
+
+/--
+FIFO delivery need only supply a prefix of the attempted checked response. A
+successful client read proves that the prefix is the complete response, even
+when the supervisor's write has not yet returned.
+-/
+theorem read_encoded_prefix (descriptor : Fd) (response : Response)
+    (encoding : Response.Encoding response) (trace : List (Event Operation)) (reply : Reply)
+    (execution : (machine descriptor).Executes ResponseAccumulator.empty trace (.ok reply))
+    (delivered : Reads descriptor trace bytes)
+    (fifoPrefix : bytes ++ remaining = encoding.val.toList) :
+    remaining = [] ∧ reply = response.reply := by
+  obtain ⟨actual, reads, parsed⟩ := read_success_provenance _ _ _ _ execution
+  rw [reads.unique delivered] at parsed
+  have encoded := encoding.property.2
+  change ResponseAccumulator.empty.parse encoding.val.toList = .ok response.reply at encoded
+  rw [← fifoPrefix] at encoded
+  exact ResponseAccumulator.parse_success_prefix _ _ _ _ _ parsed encoded
+
+def invoke : {α : Type} → Operation α → IO α
+  | _, .read descriptor => Posix.read descriptor 1
+
+def checked (descriptor : Fd) : IO {result : Except Error Reply //
+    ∃ trace, (machine descriptor).Executes ResponseAccumulator.empty trace result} :=
+  (machine descriptor).interpret invoke ResponseAccumulator.empty
+
+end ReplyEffects
 
 inductive Result where
   | acknowledged
@@ -423,7 +402,7 @@ inductive Result where
   | release (alive : Bool)
 deriving BEq, DecidableEq, Repr
 
-private def checkReply (request : Request) (reply : Reply) : Except Error Result :=
+def checkReply (request : Request) (reply : Reply) : Except Error Result :=
   match reply with
   | .rejected error => .error (.rejected request error)
   | .ok =>
@@ -439,12 +418,156 @@ private def checkReply (request : Request) (reply : Reply) : Except Error Result
       | .release _ => pure (.release alive)
       | _ => .error (.protocol (.unexpected (if alive then "OK 1" else "OK 0")))
 
-private def terminate
-    (client : Client) (state : ProtocolState) (error : Error) :
-    Std.AtomicT ProtocolState IO (Except Error Result) := do
-  set state.fail
-  discard <| Posix.close client.descriptor
-  pure (.error error)
+/-- A RELEASE acknowledgement cannot be confused with generic OK or another reply. -/
+theorem checkReply_release_exact (token : RegistrationToken) (reply : Reply) (alive : Bool) :
+    checkReply (.release token) reply = .ok (.release alive) ↔ reply = .release alive := by
+  cases reply <;> simp [checkReply, pure, Except.pure]
+
+namespace RequestEffects
+
+open Process.Effect
+
+inductive Operation : Type → Type where
+  | publish (state : ProtocolState) : Operation Unit
+  | write (descriptor : Fd) (bytes : ByteArray) : Operation (SysResult Unit)
+  | read (descriptor : Fd) : Operation {result : Except Error Reply //
+      ∃ trace, (ReplyEffects.machine descriptor).Executes ResponseAccumulator.empty trace result}
+  | close (descriptor : Fd) : Operation (SysResult Unit)
+
+def fail (descriptor : Fd) (state : ProtocolState) (error : Error) :
+    Program Operation (Except Error Result) :=
+  .call (.publish state.fail) fun () =>
+    .call (.close descriptor) fun _ => .done (.error error)
+
+private def transaction (descriptor : Fd) (state : ProtocolState) (request : Request) :
+    Program Operation (Except Error Result) :=
+  match state.beginRequest with
+  | .error error => .done (.error error)
+  | .ok awaiting => .call (.publish awaiting) fun () =>
+      .call (.write descriptor request.encode) fun written =>
+        match written with
+        | .error error => fail descriptor awaiting (.transport error)
+        | .ok () => .call (.read descriptor) fun received =>
+            match received.val with
+            | .error error => fail descriptor awaiting error
+            | .ok reply =>
+                match checkReply request reply with
+                | .ok result => .call (.publish awaiting.settle) fun () => .done (.ok result)
+                | .error (.rejected rejected error) =>
+                    .call (.publish awaiting.settle) fun () => .done (.error (.rejected rejected error))
+                | .error error => fail descriptor awaiting error
+
+def program (descriptor : Fd) (state : ProtocolState) (request : Request) :
+    Program Operation (Except Error Result) :=
+  match request.checkedEncoding with
+  | none => .done (.error (.protocol (.unexpected "invalid request encoding")))
+  | some _ => transaction descriptor state request
+
+theorem success_has_encoding (descriptor : Fd) (state : ProtocolState) (request : Request)
+    (trace : List (Event Operation)) (result : Result)
+    (execution : Executes (program descriptor state request) trace (.ok result)) :
+    Nonempty (Request.Encoding request) := by
+  unfold program at execution
+  split at execution
+  · cases execution
+  · rename_i encoding _
+    exact ⟨encoding⟩
+
+private theorem fail_not_success (descriptor : Fd) (state : ProtocolState)
+    (error : Error) (trace : List (Event Operation)) (result : Result) :
+    ¬ Executes (fail descriptor state error) trace (.ok result) := by
+  intro execution
+  cases execution with
+  | call execution => cases execution with
+    | call execution => cases execution
+
+/-- Successful requests write their exact encoding, then accept a request-typed reply. -/
+theorem success_corresponds (descriptor : Fd) (state : ProtocolState) (request : Request)
+    (trace : List (Event Operation)) (result : Result)
+    (execution : Executes (program descriptor state request) trace (.ok result)) :
+    ∃ awaiting reply,
+      state.beginRequest = .ok awaiting ∧ checkReply request reply = .ok result ∧
+      (∃ reads, (ReplyEffects.machine descriptor).Executes ResponseAccumulator.empty reads (.ok reply)) ∧
+      ∃ received, received.val = .ok reply ∧
+        trace = [⟨_, .publish awaiting, ()⟩,
+          ⟨_, .write descriptor request.encode, .ok ()⟩,
+          ⟨_, .read descriptor, received⟩, ⟨_, .publish awaiting.settle, ()⟩] := by
+  replace execution : Executes (transaction descriptor state request) trace (.ok result) := by
+    unfold program at execution
+    split at execution
+    · cases execution
+    · exact execution
+  unfold transaction at execution
+  split at execution
+  · cases execution
+  · rename_i awaiting began
+    cases execution with
+    | call execution =>
+      cases execution with
+      | call execution =>
+        rename_i tail written
+        cases written with
+        | error error => exact False.elim (fail_not_success _ _ _ _ _ execution)
+        | ok value =>
+          cases value
+          cases execution with
+          | call execution =>
+            rename_i tail received
+            dsimp only at execution
+            generalize returned : received.val = response at execution
+            cases response with
+            | error error => exact False.elim (fail_not_success _ _ _ _ _ execution)
+            | ok reply =>
+              dsimp only at execution
+              split at execution
+              · rename_i accepted checked
+                cases execution with
+                | call execution =>
+                  cases execution
+                  refine ⟨awaiting, reply, began, checked, ?_, received, returned, rfl⟩
+                  simpa only [returned] using received.property
+              · cases execution with
+                | call execution => cases execution
+              · exact False.elim (fail_not_success _ _ _ _ _ execution)
+
+end RequestEffects
+
+private def RequestEffects.invoke : {α : Type} → RequestEffects.Operation α →
+    Std.AtomicT ProtocolState IO α
+  | _, .publish state => set state
+  | _, .write descriptor bytes => Posix.writeAll descriptor bytes
+  | _, .read descriptor => ReplyEffects.checked descriptor
+  | _, .close descriptor => Posix.close descriptor
+
+/-- The production interpreter's execution of one client operation. -/
+def RequestEffects.Executed
+    (semantics : Process.Effect.MonadSemantics (Std.AtomicT ProtocolState IO) world)
+    {α : Type} (operation : RequestEffects.Operation α) (before : world)
+    (returned : α) (after : world) : Prop :=
+  semantics.execute (RequestEffects.invoke operation) before returned after
+
+abbrev CheckedRequest (client : Client) (request : Request) :=
+  {result : Except Error Result // ∃ state trace,
+    Process.Effect.Executes (RequestEffects.program client.descriptor state request) trace result}
+
+private def requestBody (client : Client) (request : Request) :
+    Std.AtomicT ProtocolState IO (CheckedRequest client request) := do
+  let current ← get
+  let checked ← (RequestEffects.program client.descriptor current request).interpret RequestEffects.invoke
+  pure ⟨checked.val, by
+    obtain ⟨trace, execution⟩ := checked.property
+    exact ⟨current, trace, execution⟩⟩
+
+/-- A property of the client's exclusively owned protocol cell. -/
+def ProtocolCell (client : Client) (property : Std.Mutex ProtocolState → Prop) : Prop :=
+  property client.protocol
+
+/-- Execution of the actual serialized transaction body. -/
+def ExecutesRequestBody (client : Client) (request : Request)
+    (semantics : Process.Effect.MonadSemantics (Std.AtomicT ProtocolState IO) (world × ProtocolState))
+    (before : world × ProtocolState) (returned : CheckedRequest client request)
+    (after : world × ProtocolState) : Prop :=
+  semantics.execute (requestBody client request) before returned after
 
 /--
 Perform one complete serialized request/response transaction.  Any ambiguous
@@ -453,28 +576,10 @@ a partial write or malformed response could apply an operation twice or pair a
 later response with the wrong request.  A well-formed `ERROR errno` is instead
 a definitive rejection and leaves the channel usable.
 -/
-def request (client : Client) (request : Request) : IO (Except Error Result) := do
+def requestChecked (client : Client) (request : Request) :
+    IO (CheckedRequest client request) := do
   try
-    client.protocol.atomically do
-      let current ← get
-      match current.beginRequest with
-      | .error error => pure (.error error)
-      | .ok awaiting =>
-          set awaiting
-          match ← Posix.writeAll client.descriptor request.encode with
-          | .error error => client.terminate awaiting (.transport error)
-          | .ok () =>
-              match ← readReply client.descriptor with
-              | .error error => client.terminate awaiting error
-              | .ok reply =>
-                  match checkReply request reply with
-                  | .ok result =>
-                      set awaiting.settle
-                      pure (.ok result)
-                  | .error (.rejected rejected error) =>
-                      set awaiting.settle
-                      pure (.error (.rejected rejected error))
-                  | .error error => client.terminate awaiting error
+    client.protocol.atomically (requestBody client request)
   catch exception =>
     -- An exception/cancellation at any point after beginRequest is an
     -- ambiguous control effect. Publish terminal state and close the channel;
@@ -485,6 +590,43 @@ def request (client : Client) (request : Request) : IO (Except Error Result) := 
       discard <| Posix.close client.descriptor
     throw exception
 
+def request (client : Client) (request : Request) : IO (Except Error Result) := do
+  pure (← client.requestChecked request).val
+
+/-- Erased evidence for an exact request's generic OK response. -/
+abbrev Acknowledged (request : Request) :=
+  { _value : Unit // ∃ descriptor state trace,
+      Process.Effect.Executes (RequestEffects.program descriptor state request)
+        trace (.ok .acknowledged) }
+
+def acknowledgeChecked (client : Client) (request : Request) (unexpected : String) :
+    IO (Except Error (Acknowledged request)) := do
+  let checked ← client.requestChecked request
+  match returned : checked.val with
+  | .ok .acknowledged => pure (.ok ⟨(), by
+      refine ⟨client.descriptor, ?_⟩
+      simpa only [returned] using checked.property⟩)
+  | .ok (.registered _) | .ok (.release _) =>
+      pure (.error (.protocol (.unexpected unexpected)))
+  | .error error => pure (.error error)
+
+/-- Erased evidence for REGISTER's exact group and returned token. -/
+abbrev Registered (group : ProcessGroupId) (token : RegistrationToken) :=
+  { _value : Unit // ∃ descriptor state trace,
+      Process.Effect.Executes (RequestEffects.program descriptor state (.register group))
+        trace (.ok (.registered token)) }
+
+def registerChecked (client : Client) (group : ProcessGroupId) :
+    IO (Except Error (Σ token, Registered group token)) := do
+  let checked ← client.requestChecked (.register group)
+  match returned : checked.val with
+  | .ok (.registered token) => pure (.ok ⟨token, (), by
+      refine ⟨client.descriptor, ?_⟩
+      simpa only [returned] using checked.property⟩)
+  | .ok .acknowledged | .ok (.release _) =>
+      pure (.error (.protocol (.unexpected "missing registration token")))
+  | .error error => pure (.error error)
+
 def ping (client : Client) : IO (Except Error Unit) := do
   match ← client.request .ping with
   | .ok .acknowledged => pure (.ok ())
@@ -494,27 +636,15 @@ def ping (client : Client) : IO (Except Error Unit) := do
 
 def register (client : Client) (processGroup : ProcessGroupId) :
     IO (Except Error RegistrationToken) := do
-  match ← client.request (.register processGroup) with
-  | .ok (.registered token) => pure (.ok token)
-  | .ok .acknowledged | .ok (.release _) =>
-      pure (.error (.protocol (.unexpected "missing registration token")))
-  | .error error => pure (.error error)
+  pure ((← client.registerChecked processGroup).map Sigma.fst)
 
 def confirm (client : Client) (token : RegistrationToken) :
     IO (Except Error Unit) := do
-  match ← client.request (.confirm token) with
-  | .ok .acknowledged => pure (.ok ())
-  | .ok (.registered _) | .ok (.release _) =>
-      pure (.error (.protocol (.unexpected "unexpected CONFIRM response")))
-  | .error error => pure (.error error)
+  pure ((← client.acknowledgeChecked (.confirm token) "unexpected CONFIRM response").map fun _ => ())
 
 def abort (client : Client) (token : RegistrationToken) :
     IO (Except Error Unit) := do
-  match ← client.request (.abort token) with
-  | .ok .acknowledged => pure (.ok ())
-  | .ok (.registered _) | .ok (.release _) =>
-      pure (.error (.protocol (.unexpected "unexpected ABORT response")))
-  | .error error => pure (.error error)
+  pure ((← client.acknowledgeChecked (.abort token) "unexpected ABORT response").map fun _ => ())
 
 def signal
     (client : Client) (token : RegistrationToken) (signal : ManagedSignal) :
@@ -530,14 +660,32 @@ inductive ReleaseResult where
   | released
 deriving BEq, DecidableEq, Repr
 
+/-- Each positive release response retains its exact serialized wire transaction. -/
+structure CheckedRelease (token : RegistrationToken) where
+  descriptor : Fd
+  value : Except Error ReleaseResult
+  acknowledged : value = .ok .released → ∃ state trace,
+    Process.Effect.Executes (RequestEffects.program descriptor state (.release token))
+      trace (.ok (.release false))
+
+def releaseChecked (client : Client) (token : RegistrationToken) :
+    IO (CheckedRelease token) := do
+  let checked ← client.requestChecked (.release token)
+  let rejected (value : Except Error ReleaseResult)
+      (notReleased : value ≠ .ok .released) : CheckedRelease token :=
+    ⟨client.descriptor, value, fun same => False.elim (notReleased same)⟩
+  match returned : checked.val with
+  | .ok (.release true) => pure (rejected (.ok .alive) (by intro same; cases same))
+  | .ok (.release false) => pure ⟨client.descriptor, .ok .released, fun _ => by
+      simpa only [returned] using checked.property⟩
+  | .ok .acknowledged | .ok (.registered _) =>
+      pure (rejected (.error (.protocol (.unexpected "unexpected RELEASE response")))
+        (by intro same; cases same))
+  | .error error => pure (rejected (.error error) (by intro same; cases same))
+
 def release (client : Client) (token : RegistrationToken) :
     IO (Except Error ReleaseResult) := do
-  match ← client.request (.release token) with
-  | .ok (.release true) => pure (.ok .alive)
-  | .ok (.release false) => pure (.ok .released)
-  | .ok .acknowledged | .ok (.registered _) =>
-      pure (.error (.protocol (.unexpected "unexpected RELEASE response")))
-  | .error error => pure (.error error)
+  pure (← client.releaseChecked token).value
 
 /-- Idempotently close the owned guard descriptor under the request lock. -/
 def close (client : Client) : IO (Except Error Unit) :=

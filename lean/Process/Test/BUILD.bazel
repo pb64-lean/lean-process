@@ -2,6 +2,28 @@ load("@rules_lean//lean:defs.bzl", "lean_test")
 package(default_visibility = ["//visibility:public"])
 
 lean_test(
+    name = "root_cache_test",
+    srcs = ["RootCache.lean"],
+    deps = ["//lean/Process:managed", "//lean/ProcessGuard:runtime"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
+    name = "effect_readiness_test",
+    srcs = ["EffectReadiness.lean"],
+    deps = ["//lean/Process:managed"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
     name = "guarded_process_group_test",
     srcs = ["GuardedGroup.lean"],
     deps = ["//lean/Process:guarded_group"],

@@ -5,6 +5,7 @@ public import ProcessGuard.Posix.Constants
 public import ProcessGuard.Posix.Native
 public import ProcessGuard.Signals
 public import Std.Internal.UV.System
+public import Process.Effect
 
 public section
 
@@ -183,6 +184,127 @@ def signalProcess (pid : Pid) (signal : GroupSignal) : IO (SysResult Unit) := do
           | .kill => Constants.signalKill
         Native.killRaw (Int32.ofNat pid.toNat) number
 
+namespace PidfdEffects
+
+open Process.Effect
+
+inductive Operation : Type → Type where
+  | open (pid : Pid) : Operation (SysResult Fd)
+  | send (descriptor : Fd) (signal : Int32) (flags : UInt32) : Operation (SysResult Unit)
+  | close (descriptor : Fd) : Operation (SysResult Unit)
+
+def invoke : {α : Type} → Operation α → IO α
+  | _, .open pid => Native.pidfdOpenRaw pid Constants.pidfdOpenFlags
+  | _, .send descriptor signal flags => Native.pidfdSendSignalRaw descriptor signal flags
+  | _, .close descriptor => Native.closeRaw descriptor
+
+def probe (descriptor : Fd) : Program Operation (SysResult Bool) :=
+  match validateFd descriptor with
+  | .error error => .done (.error error)
+  | .ok () => .call (.send descriptor 0 Constants.pidfdSignalProcessGroup) fun result =>
+      .done (match result with
+        | .ok () => .ok true
+        | .error error => if error == Errno.noSuchProcess then .ok false else .error error)
+
+def signalNumber : GroupSignal → Int32
+  | .term => Constants.signalTerminate
+  | .kill => Constants.signalKill
+
+def signal (descriptor : Fd) (kind : GroupSignal) : Program Operation (SysResult Unit) :=
+  match validateFd descriptor with
+  | .error error => .done (.error error)
+  | .ok () => .call (.send descriptor (signalNumber kind) Constants.pidfdSignalProcessGroup) .done
+
+/-- Only ESRCH from the exact group-scoped pidfd probe can establish absence. -/
+theorem probe_false_exact (descriptor : Fd) (trace : List (Event Operation))
+    (execution : Executes (probe descriptor) trace (.ok false)) :
+    trace = [⟨_, .send descriptor 0 Constants.pidfdSignalProcessGroup,
+      .error Errno.noSuchProcess⟩] := by
+  unfold probe at execution
+  split at execution
+  · cases execution
+  · cases execution with
+    | call execution =>
+      rename_i tail result
+      cases result with
+      | ok value => cases value; cases execution
+      | error error =>
+        dsimp only at execution
+        split at execution
+        · rename_i absent
+          have same : error = Errno.noSuchProcess := eq_of_beq absent
+          cases same
+          cases execution
+          rfl
+        · cases execution
+
+/-- A signal uses the retained descriptor and the process-group flag exactly. -/
+theorem signal_invocation_exact (descriptor actualDescriptor : Fd) (kind : GroupSignal)
+    (trace : List (Event Operation)) (number : Int32) (flags : UInt32)
+    (invocation : Invokes (signal descriptor kind) trace (.send actualDescriptor number flags)) :
+    actualDescriptor = descriptor ∧ number = signalNumber kind ∧
+      flags = Constants.pidfdSignalProcessGroup ∧ trace = [] := by
+  unfold signal at invocation
+  split at invocation
+  · cases invocation
+  · cases invocation with
+    | here => exact ⟨rfl, rfl, rfl, rfl⟩
+    | step invocation => cases invocation
+
+private def rejectOpened (descriptor : Fd) (error : Errno) :
+    Program Operation (SysResult Fd) :=
+  .call (.close descriptor) fun _ => .done (.error error)
+
+private def checkOpened (descriptor : Fd) : Program Operation (SysResult Fd) :=
+  match validateFd descriptor with
+  | .error error => rejectOpened descriptor error
+  | .ok () => .call (.send descriptor 0 Constants.pidfdSignalProcessGroup) fun result =>
+      match result with
+      | .ok () => .done (.ok descriptor)
+      | .error error => rejectOpened descriptor error
+
+def openLeader (group : Pgid) : Program Operation (SysResult Fd) :=
+  if group ≤ 1 || !validCInt group then .done (.error Errno.invalidArgument)
+  else .call (.open group) fun result =>
+    match result with
+    | .error error => .done (.error error)
+    | .ok descriptor => checkOpened descriptor
+
+private theorem rejectOpened_not_success (descriptor : Fd) (error : Errno)
+    (trace : List (Event Operation)) (returned : Fd) :
+    ¬ Executes (rejectOpened descriptor error) trace (.ok returned) := by
+  intro execution
+  cases execution with
+  | call execution => cases execution
+
+/-- A leader handle is published only after opening and probing that same pidfd. -/
+theorem open_success_pinned (group : Pgid) (descriptor : Fd)
+    (trace : List (Event Operation))
+    (execution : Executes (openLeader group) trace (.ok descriptor)) :
+    trace = [⟨_, .open group, .ok descriptor⟩,
+      ⟨_, .send descriptor 0 Constants.pidfdSignalProcessGroup, .ok ()⟩] := by
+  unfold openLeader at execution
+  split at execution
+  · cases execution
+  · cases execution with
+    | call execution =>
+      rename_i tail opened
+      cases opened with
+      | error error => cases execution
+      | ok actual =>
+        unfold checkOpened at execution
+        dsimp only at execution
+        split at execution
+        · exact False.elim (rejectOpened_not_success _ _ _ _ execution)
+        · cases execution with
+          | call execution =>
+            rename_i tail probed
+            cases probed with
+            | error error => exact False.elim (rejectOpened_not_success _ _ _ _ execution)
+            | ok value => cases value; cases execution; rfl
+
+end PidfdEffects
+
 /--
 Probe the process group attached to an exact leader pidfd.  Linux resolves the
 retained `struct pid` as `PIDTYPE_PGID`; it never performs a numeric PID/PGID
@@ -190,27 +312,12 @@ lookup.  Kernels without `PIDFD_SIGNAL_PROCESS_GROUP` return an error and are
 never given a `kill(2)` fallback.
 -/
 def pidfdGroupIsAlive (descriptor : Fd) : IO (SysResult Bool) := do
-  match validateFd descriptor with
-  | .error error => pure (.error error)
-  | .ok () =>
-      match ← Native.pidfdSendSignalRaw descriptor 0
-          Constants.pidfdSignalProcessGroup with
-      | .ok () => pure (.ok true)
-      | .error error =>
-          if error == Errno.noSuchProcess then pure (.ok false)
-          else pure (.error error)
+  pure (← (PidfdEffects.probe descriptor).interpret PidfdEffects.invoke).val
 
 /-- Signal only the exact process group pinned by a retained leader pidfd. -/
 def signalPidfdGroup
     (descriptor : Fd) (signal : GroupSignal) : IO (SysResult Unit) := do
-  match validateFd descriptor with
-  | .error error => pure (.error error)
-  | .ok () =>
-      let number := match signal with
-        | .term => Constants.signalTerminate
-        | .kill => Constants.signalKill
-      Native.pidfdSendSignalRaw descriptor number
-        Constants.pidfdSignalProcessGroup
+  pure (← (PidfdEffects.signal descriptor signal).interpret PidfdEffects.invoke).val
 
 /--
 Bind a live process-group leader identity without ever signaling it.
@@ -222,16 +329,7 @@ leader with no surviving group, and a kernel predating Linux 6.9 are rejected;
 the descriptor is closed exactly once on every rejected path.
 -/
 def openProcessGroupLeader (group : Pgid) : IO (SysResult Fd) := do
-  if group ≤ 1 || !validCInt group then
-    pure (.error Errno.invalidArgument)
-  else
-    match ← Native.pidfdOpenRaw group Constants.pidfdOpenFlags with
-    | .error error => pure (.error error)
-    | .ok descriptor =>
-        match ← pidfdGroupIsAlive descriptor with
-        | .ok true => pure (.ok descriptor)
-        | .ok false => closeThenError descriptor Errno.noSuchProcess
-        | .error error => closeThenError descriptor error
+  pure (← (PidfdEffects.openLeader group).interpret PidfdEffects.invoke).val
 
 /-!
 `close(2)` is a consuming operation on Linux. Once the syscall is invoked for
@@ -311,31 +409,142 @@ closed Handle object for Lean's eventual runtime finalizer.
 def closeWriteHandle (handle : IO.FS.Handle) : IO (SysResult Unit) :=
   Native.handleCloseWriteRaw handle
 
-private partial def writeRemaining
-    (descriptor : Fd) (bytes : ByteArray) (offset : Nat) : IO (SysResult Unit) := do
-  if offset >= bytes.size then
-    pure (.ok ())
+namespace WriteEffects
+
+open Process.Effect
+
+inductive Operation : Type → Type where
+  | write (descriptor : Fd) (bytes : ByteArray) (offset count : Nat) : Operation (SysResult USize)
+
+def invoke : {α : Type} → Operation α → IO α
+  | _, .write descriptor bytes offset count =>
+      Native.writeRaw descriptor bytes (USize.ofNat offset) (USize.ofNat count)
+
+def step (descriptor : Fd) (bytes : ByteArray) (offset : Nat) :
+    Program Operation (Sum (SysResult Unit) Nat) :=
+  if offset >= bytes.size then .done (.inl (.ok ()))
   else
     let remaining := bytes.size - offset
-    match ← Native.writeRaw descriptor bytes (USize.ofNat offset) (USize.ofNat remaining) with
-    | .error error =>
-        if error == Errno.interrupted then
-          writeRemaining descriptor bytes offset
-        else
-          pure (.error error)
-    | .ok count =>
-        if count == 0 then
-          pure (.error Errno.io)
-        else if count.toNat > remaining then
-          pure (.error Errno.io)
-        else
-          writeRemaining descriptor bytes (offset + count.toNat)
+    .call (.write descriptor bytes offset remaining) fun result =>
+      match result with
+      | .error error =>
+          if error == Errno.interrupted then .done (.inr offset)
+          else .done (.inl (.error error))
+      | .ok count =>
+          if count == 0 then .done (.inl (.error Errno.io))
+          else if count.toNat > remaining then .done (.inl (.error Errno.io))
+          else .done (.inr (offset + count.toNat))
+
+def machine (descriptor : Fd) (bytes : ByteArray) : Machine Operation Nat (SysResult Unit) :=
+  ⟨step descriptor bytes⟩
+
+/-- Exact successive slices passed to the raw write syscall; only EINTR retries a slice. -/
+inductive Writes (descriptor : Fd) (bytes : ByteArray) :
+    Nat → List (Event Operation) → Nat → Prop where
+  | empty (offset : Nat) : Writes descriptor bytes offset [] offset
+  | interrupted (offset : Nat) (trace : List (Event Operation)) (finish : Nat) :
+      offset < bytes.size → Writes descriptor bytes offset trace finish →
+      Writes descriptor bytes offset
+        (⟨_, .write descriptor bytes offset (bytes.size - offset), .error Errno.interrupted⟩ :: trace) finish
+  | written (offset : Nat) (count : USize) (trace : List (Event Operation)) (finish : Nat) :
+      offset < bytes.size → 0 < count.toNat → count.toNat ≤ bytes.size - offset →
+      Writes descriptor bytes (offset + count.toNat) trace finish →
+      Writes descriptor bytes offset
+        (⟨_, .write descriptor bytes offset (bytes.size - offset), .ok count⟩ :: trace) finish
+
+private theorem step_finished (descriptor : Fd) (bytes : ByteArray) (offset : Nat)
+    (trace : List (Event Operation))
+    (execution : Executes (step descriptor bytes offset) trace (.inl (.ok ()))) :
+    bytes.size ≤ offset ∧ trace = [] := by
+  unfold step at execution
+  split at execution
+  · rename_i finished
+    cases execution
+    exact ⟨finished, rfl⟩
+  · cases execution with
+    | call execution =>
+      rename_i tail result
+      cases result with
+      | error error => dsimp only at execution; split at execution <;> cases execution
+      | ok count =>
+          dsimp only at execution
+          split at execution
+          · cases execution
+          · split at execution <;> cases execution
+
+private theorem step_continues (descriptor : Fd) (bytes : ByteArray) (offset next : Nat)
+    (trace : List (Event Operation))
+    (execution : Executes (step descriptor bytes offset) trace (.inr next)) :
+    offset < bytes.size ∧
+      ((next = offset ∧ trace = [⟨_, .write descriptor bytes offset (bytes.size - offset),
+          .error Errno.interrupted⟩]) ∨
+       ∃ count : USize, 0 < count.toNat ∧ count.toNat ≤ bytes.size - offset ∧
+         next = offset + count.toNat ∧ trace = [⟨_,
+           .write descriptor bytes offset (bytes.size - offset), .ok count⟩]) := by
+  unfold step at execution
+  split at execution
+  · cases execution
+  · rename_i unfinished
+    refine ⟨by omega, ?_⟩
+    cases execution with
+    | call execution =>
+      rename_i tail result
+      cases result with
+      | error error =>
+          dsimp only at execution
+          split at execution
+          · rename_i interrupted
+            cases execution
+            have same : error = Errno.interrupted := by simpa using interrupted
+            subst error
+            exact Or.inl ⟨rfl, rfl⟩
+          · cases execution
+      | ok count =>
+          dsimp only at execution
+          split at execution
+          · cases execution
+          · rename_i nonzero
+            split at execution
+            · cases execution
+            · rename_i bounded
+              cases execution
+              have nonzero : count ≠ 0 := by simpa using nonzero
+              have positive : 0 < count.toNat := by
+                have : count.toNat ≠ 0 := by
+                  intro zero
+                  apply nonzero
+                  exact USize.toNat_inj.mp zero
+                omega
+              exact Or.inr ⟨count, positive, by omega, rfl, rfl⟩
+
+/-- Successful writeAll submits every byte once, in order, despite short writes and EINTR. -/
+theorem success_writes_exact (descriptor : Fd) (bytes : ByteArray) (offset : Nat)
+    (bounded : offset ≤ bytes.size) (trace : List (Event Operation))
+    (execution : (machine descriptor bytes).Executes offset trace (.ok ())) :
+    Writes descriptor bytes offset trace bytes.size := by
+  generalize resultEq : Except.ok () = result at execution
+  revert bounded
+  induction execution with
+  | done execution =>
+      intro bounded
+      rw [← resultEq] at execution
+      obtain ⟨finished, rfl⟩ := step_finished _ _ _ _ execution
+      have same := Nat.le_antisymm bounded finished
+      simpa only [same] using Writes.empty (descriptor := descriptor) (bytes := bytes) bytes.size
+  | next execution remaining ih =>
+      intro bounded
+      obtain ⟨unfinished, alternatives⟩ := step_continues _ _ _ _ _ execution
+      rcases alternatives with ⟨rfl, rfl⟩ | ⟨count, positive, within, rfl, rfl⟩
+      · exact .interrupted _ _ _ unfinished (ih resultEq bounded)
+      · exact .written _ _ _ _ unfinished positive within (ih resultEq (by omega))
+
+end WriteEffects
 
 /-- Write the complete payload, retrying interrupted and partial writes in Lean. -/
 def writeAll (descriptor : Fd) (bytes : ByteArray) : IO (SysResult Unit) := do
   match validateFd descriptor with
   | .error error => pure (.error error)
-  | .ok () => writeRemaining descriptor bytes 0
+  | .ok () => pure (← (WriteEffects.machine descriptor bytes).interpret WriteEffects.invoke 0).val
 
 def fsync (descriptor : Fd) : IO (SysResult Unit) := do
   match validateFd descriptor with
@@ -1085,22 +1294,34 @@ def descriptorIsUnlinked
     | .error error => pure (.error error)
     | .ok stat => pure (.ok (stat.identity == expected && stat.linkCount == 0))
 
-private partial def secureRandomLoop
-    (remaining : Nat) (accumulator : ByteArray) : IO (SysResult ByteArray) := do
-  if remaining == 0 then
-    pure (.ok accumulator)
-  else
-    match ← Native.randomBytesRaw (UInt32.ofNat remaining) with
+namespace RandomEffects
+
+open Process.Effect
+
+inductive Operation : Type → Type where
+  | random (maximum : UInt32) : Operation (SysResult ByteArray)
+
+def invoke : {α : Type} → Operation α → IO α
+  | _, .random maximum => Native.randomBytesRaw maximum
+
+def step (state : Nat × ByteArray) : Program Operation (Sum (SysResult ByteArray) (Nat × ByteArray)) :=
+  if state.1 == 0 then .done (.inl (.ok state.2))
+  else .call (.random (UInt32.ofNat state.1)) fun result => .done <|
+    match result with
     | .error error =>
-        if error == Errno.interrupted then
-          secureRandomLoop remaining accumulator
-        else
-          pure (.error error)
+        if error == Errno.interrupted then .inr state else .inl (.error error)
     | .ok bytes =>
-        if bytes.isEmpty || bytes.size > remaining then
-          pure (.error Errno.io)
-        else
-          secureRandomLoop (remaining - bytes.size) (accumulator ++ bytes)
+        if bytes.isEmpty || bytes.size > state.1 then .inl (.error Errno.io)
+        else .inr (state.1 - bytes.size, state.2 ++ bytes)
+
+def machine : Machine Operation (Nat × ByteArray) (SysResult ByteArray) := ⟨step⟩
+
+def read (remaining : Nat) (accumulator : ByteArray) : IO (SysResult ByteArray) := do
+  pure (← machine.interpret invoke (remaining, accumulator)).val
+
+end RandomEffects
+
+private def secureRandomLoop := RandomEffects.read
 
 /-- Read exactly `count` kernel-random bytes; the native adapter performs one operation per call. -/
 def secureRandomBytes (count : UInt32) : IO (SysResult ByteArray) := do
@@ -1207,33 +1428,106 @@ def regularFilePathMatchesIdentity
   | .error error =>
       if error == Errno.notFound then pure (.ok false) else pure (.error error)
 
-/--
-Open and validate a linked private regular file below a retained directory.
-This is useful both for bounded data consumption and for testing publication
-postconditions without following a pathname or exposing raw `stat` data.
--/
+namespace PrivateInputEffects
+
+open Process.Effect
+
+inductive Operation : Type → Type where
+  | openAt (directory : Fd) (name : String) : Operation (SysResult Fd)
+  | stat (descriptor : Fd) : Operation (SysResult StatSnapshot)
+  | owner : Operation UInt32
+  | close (descriptor : Fd) : Operation (SysResult Unit)
+
+def invoke : {α : Type} → Operation α → IO α
+  | _, .openAt directory name =>
+      Native.openAtRaw directory name readablePrivateFileFlags 0
+  | _, .stat descriptor => fstat descriptor
+  | _, .owner => Native.geteuidRaw
+  | _, .close descriptor => Native.closeRaw descriptor
+
+/-- Policy is checked against the opened descriptor, not a pathname snapshot. -/
+def Authenticated (stat : StatSnapshot) (owner : UInt32) (maximumBytes : UInt64) : Bool :=
+  isRegular stat && ownedBy stat owner &&
+    permissionBits stat Constants.allPermissionBits ==
+      UInt64.ofNat Constants.privateFileMode.toNat &&
+    stat.linkCount > 0 && (stat.sizeBits > 0 && stat.sizeBits <= maximumBytes)
+
+def reject (descriptor : Fd) (error : Errno) :
+    Program Operation (SysResult (Fd × UInt64)) :=
+  .call (.close descriptor) fun _ => .done (.error error)
+
+def program
+    (directory : Fd) (name : String) (maximumBytes : UInt64) :
+    Program Operation (SysResult (Fd × UInt64)) :=
+  if !validCInt directory || !isFlatName name || maximumBytes == 0 ||
+      maximumBytes > Constants.signedInt64Max then
+    .done (.error Errno.invalidArgument)
+  else
+    .call (.openAt directory name) fun opened =>
+      match opened with
+      | .error error => .done (.error error)
+      | .ok descriptor => .call (.stat descriptor) fun observed =>
+          match observed with
+          | .error error => reject descriptor error
+          | .ok stat => .call .owner fun owner =>
+              if Authenticated stat owner maximumBytes then
+                .done (.ok (descriptor, stat.sizeBits))
+              else reject descriptor Errno.permissionDenied
+
+private theorem reject_not_success
+    (descriptor : Fd) (error : Errno) (result : Fd × UInt64)
+    (trace : List (Event Operation)) :
+    ¬ Executes (reject descriptor error) trace (.ok result) := by
+  intro execution
+  cases execution with
+  | call execution => cases execution
+
+/-- Success contains the exact successful open/stat/owner observations and checks. -/
+theorem success_authenticated
+    (directory descriptor : Fd) (name : String) (maximumBytes size : UInt64)
+    (trace : List (Event Operation))
+    (execution : Executes (program directory name maximumBytes) trace
+      (.ok (descriptor, size))) :
+    ∃ stat owner, Authenticated stat owner maximumBytes = true ∧ size = stat.sizeBits ∧
+      trace = [⟨_, .openAt directory name, .ok descriptor⟩,
+        ⟨_, .stat descriptor, .ok stat⟩, ⟨_, .owner, owner⟩] := by
+  unfold program at execution
+  split at execution
+  · cases execution
+  · cases execution with
+    | call execution =>
+      rename_i tail opened
+      cases opened with
+      | error error => cases execution
+      | ok actual =>
+        cases execution with
+        | call execution =>
+          rename_i tail observed
+          cases observed with
+          | error error => exact False.elim (reject_not_success _ _ _ _ execution)
+          | ok stat =>
+            cases execution with
+            | call execution =>
+              rename_i tail owner
+              dsimp only at execution
+              split at execution
+              · rename_i accepted
+                cases execution
+                exact ⟨stat, owner, accepted, rfl, rfl⟩
+              · exact False.elim (reject_not_success _ _ _ _ execution)
+
+def openChecked (directory : Fd) (name : String) (maximumBytes : UInt64) :
+    IO {result : SysResult (Fd × UInt64) //
+      ∃ trace, Executes (program directory name maximumBytes) trace result} :=
+  (program directory name maximumBytes).interpret invoke
+
+end PrivateInputEffects
+
+/-- Open a descriptor-authenticated, bounded private input relative to a retained directory. -/
 def openPrivateInputAt
     (directory : Fd) (name : String) (maximumBytes : UInt64) :
     IO (SysResult (Fd × UInt64)) := do
-  if !validCInt directory || !isFlatName name || maximumBytes == 0 ||
-      maximumBytes > Constants.signedInt64Max then
-    pure (.error Errno.invalidArgument)
-  else
-    match ← Native.openAtRaw directory name readablePrivateFileFlags 0 with
-    | .error error => pure (.error error)
-    | .ok descriptor =>
-        match ← fstat descriptor with
-        | .error error => closeThenError descriptor error
-        | .ok stat =>
-            let owner ← Native.geteuidRaw
-            let validSize := stat.sizeBits > 0 && stat.sizeBits <= maximumBytes
-            if isRegular stat && ownedBy stat owner &&
-                permissionBits stat Constants.allPermissionBits ==
-                  UInt64.ofNat Constants.privateFileMode.toNat &&
-                stat.linkCount > 0 && validSize then
-              pure (.ok (descriptor, stat.sizeBits))
-              else
-                  closeThenError descriptor Errno.permissionDenied
+  return (← PrivateInputEffects.openChecked directory name maximumBytes).val
 
 /--
 Byte-preserving private-file open for cleanup of names returned by `readdir`.
@@ -1539,16 +1833,25 @@ inductive OperationLeaseState where
   | invalid
   deriving Repr, BEq
 
-private partial def operationLeaseContents (stream : NativeHandle) :
-    IO OperationLeaseState := do
-  match ← Native.readdirRaw stream with
-  | .error _ => pure .invalid
-  | .ok none => pure .empty
-  | .ok (some name) =>
-      if name == ".".toUTF8 || name == "..".toUTF8 then
-        operationLeaseContents stream
-      else
-        pure .busy
+namespace LeaseDirectoryEffects
+
+inductive Operation : Type → Type where
+  | read (stream : NativeHandle) : Operation (SysResult (Option ByteArray))
+
+def invoke : {α : Type} → Operation α → IO α
+  | _, .read stream => Native.readdirRaw stream
+
+def machine (stream : NativeHandle) : Process.Effect.Machine Operation Unit OperationLeaseState where
+  step _ := .call (.read stream) fun result => .done <| match result with
+    | .error _ => .inl .invalid
+    | .ok none => .inl .empty
+    | .ok (some name) =>
+        if name == ".".toUTF8 || name == "..".toUTF8 then .inr () else .inl .busy
+
+end LeaseDirectoryEffects
+
+private def operationLeaseContents (stream : NativeHandle) : IO OperationLeaseState := do
+  pure (← (LeaseDirectoryEffects.machine stream).interpret LeaseDirectoryEffects.invoke ()).val
 
 def inspectOperationLeases (path : String) : IO OperationLeaseState := do
   match ← openPath path directoryOpenFlags with

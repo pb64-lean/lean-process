@@ -63,6 +63,9 @@ def findToken? (registry : GroupRegistry) (token : RegistrationToken) :
     Option BoundProcessGroup :=
   registry.values.find? fun entry => entry.token == token
 
+theorem findToken?_eq_find (registry : GroupRegistry) (token : RegistrationToken) :
+    registry.findToken? token = registry.values.find? (fun entry => entry.token == token) := by rfl
+
 def findGroup? (registry : GroupRegistry) (processGroup : ProcessGroupId) :
     Option BoundProcessGroup :=
   registry.values.find? fun entry => entry.processGroup == processGroup
@@ -175,6 +178,22 @@ def confirm (registry : GroupRegistry) (token : RegistrationToken) :
   else
     .error .notFound
 
+/-- CONFIRM changes only the selected entry's phase, never its pinned descriptor. -/
+theorem confirm_exact_entry (registry next : GroupRegistry) (token : RegistrationToken)
+    (entry : BoundProcessGroup) (lookup : registry.findToken? token = some entry)
+    (success : registry.confirm token = .ok next) :
+    next.findToken? token = some { entry with phase := .confirmed } := by
+  have tokenMatches : (entry.token == token) = true :=
+    List.find?_some (p := fun candidate : BoundProcessGroup => candidate.token == token) lookup
+  unfold confirm at success
+  split at success
+  · cases success
+    simp only [findToken?, List.find?_map, Function.comp_def, confirmEntry_token]
+    change Option.map (confirmEntry token) (registry.findToken? token) = _
+    rw [lookup]
+    simp [confirmEntry, tokenMatches]
+  · contradiction
+
 /-- Remove one token and return the exact pidfd entry whose custody ended. -/
 def remove (registry : GroupRegistry) (token : RegistrationToken) :
     Except RegistryError (BoundProcessGroup × GroupRegistry) :=
@@ -188,6 +207,32 @@ def remove (registry : GroupRegistry) (token : RegistrationToken) :
         (registry.groupsUnique.filter keep)
         (Nat.le_trans (List.length_filter_le keep registry.values)
           registry.withinCapacity))
+
+/-- Removal returns the same retained identity selected by token lookup. -/
+theorem remove_returns_lookup
+    (registry next : GroupRegistry) (token : RegistrationToken)
+    (removed : BoundProcessGroup)
+    (success : registry.remove token = .ok (removed, next)) :
+    registry.findToken? token = some removed := by
+  unfold remove at success
+  split at success
+  · contradiction
+  · cases success; assumption
+
+/-- A retired token no longer resolves to any group or descriptor. -/
+theorem remove_token_absent
+    (registry next : GroupRegistry) (token : RegistrationToken)
+    (removed : BoundProcessGroup)
+    (success : registry.remove token = .ok (removed, next)) :
+    next.findToken? token = none := by
+  unfold remove at success
+  split at success
+  · contradiction
+  · cases success
+    simp only [findToken?, List.find?_eq_none]
+    intro entry member
+    have different := (List.mem_filter.mp member).2
+    simpa using different
 
 /-- Successful insertion appends exactly the new identity. -/
 theorem add_values (registry next : GroupRegistry) (entry : BoundProcessGroup)

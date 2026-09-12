@@ -82,16 +82,22 @@ private def serveNaturalExit
 
 private def servePumpFailureCleanup
     (descriptor : Fd) (events : IO.Ref (Array String)) : IO Unit := do
-  discard <| parseRegisterPid (← request descriptor events)
+  let pidText ← parseRegisterPid (← request descriptor events)
+  let some pidNat := pidText.toNat?
+    | fail s!"REGISTER PID was not decimal: {pidText}"
+  let pid := UInt32.ofNat pidNat
   send descriptor "OK REGISTERED 2\n"
   expectEq (← request descriptor events) "CONFIRM 2"
     "pump failure did not confirm staged custody"
   send descriptor "OK\n"
   expectEq (← request descriptor events) "SIGNAL 2 TERM"
     "pump failure did not enter guarded termination"
+  signalGroupAllowAbsent pid .term
   send descriptor "OK\n"
   expectEq (← request descriptor events) "RELEASE 2"
     "pump-failure termination did not atomically release absence"
+  let alive ← fromSys "pump-failure process-group liveness" (← groupIsAlive pid)
+  expect (!alive) "pump containment requested release before root reaping and group absence"
   send descriptor "OK 0\n"
 
 private def serveRegisterRejection
@@ -200,6 +206,53 @@ private def serveRetryableTermination
   expectEq (← request descriptor events) "RELEASE 4"
     "retried termination omitted atomic absence proof"
   send descriptor "OK 0\n"
+
+/-- The exact pinned group disappears and reappears while its original root lives. -/
+private def serveGroupRevival (descriptor : Fd) (events : IO.Ref (Array String)) : IO Unit := do
+  let text ← parseRegisterPid (← request descriptor events)
+  let some pid := text.toNat? | fail "group-revival REGISTER PID is not decimal"
+  let pinned ← fromSys "pin group-revival leader" (← openProcessGroupLeader (UInt32.ofNat pid))
+  let consumed ← IO.mkRef false
+  try
+    send descriptor "OK REGISTERED 6\n"
+    expectEq (← request descriptor events) "CONFIRM 6" "group-revival confirmation changed"
+    send descriptor "OK\n"
+    expectEq (← request descriptor events) "SIGNAL 6 TERM" "first group-revival TERM changed"
+    expectEq (← fromSys "observe moved group" (← pidfdGroupIsAlive pinned)) false
+      "root did not leave its pinned group"
+    match ← signalPidfdGroup pinned .term with
+    | .error error => expectEq error Errno.noSuchProcess "moved-group TERM error changed"
+    | .ok () => fail "moved group remained signalable"
+    send descriptor "OK\n"
+    expectEq (← request descriptor events) "SIGNAL 6 KILL"
+      "RELEASE was issued before the still-live root was reaped"
+    send descriptor "OK\n"
+    expectEq (← request descriptor events) "SIGNAL 6 TERM"
+      "retry did not retain the original registration"
+    expectEq (← fromSys "observe revived group" (← pidfdGroupIsAlive pinned)) true
+      "same pidfd did not resolve the revived group"
+    discard <| fromSys "terminate revived exact group" (← signalPidfdGroup pinned .term)
+    send descriptor "OK\n"
+    expectEq (← request descriptor events) "RELEASE 6" "reaped root did not permit RELEASE"
+    expectEq (← fromSys "observe reaped group" (← pidfdGroupIsAlive pinned)) false
+      "RELEASE preceded stable root retirement"
+    consumed.set true
+    discard <| fromSys "close released group-revival pidfd" (← close pinned)
+    send descriptor "OK 0\n"
+  finally unless ← consumed.get do discard <| close pinned
+
+def runGroupRevivalChild (parentGroup : UInt32) : IO UInt32 := do
+  discard <| fromSys "move workload out of original group" (← setpgid 0 parentGroup)
+  let stdout ← IO.getStdout
+  stdout.putStr "moved\n"
+  stdout.flush
+  let input ← fromSys "wait for group revival command" (← read 0 1)
+  if input.isEmpty then return 0
+  discard <| fromSys "recreate original group" (← setpgid 0 0)
+  stdout.putStr "revived\n"
+  stdout.flush
+  discard <| fromSys "wait for group termination" (← read 0 1)
+  pure 0
 
 private def awaitTask (task : Task (Except IO.Error α)) : IO α := do
   IO.ofExcept (← IO.wait task)
@@ -835,6 +888,66 @@ def testTerminationReapsRootDuringGroupProof : IO Unit := do
   closeIgnoringErrors pair.guard
   IO.FS.removeDirAll runtime
 
+def testGroupRevivalRetainsCustodyUntilRootReaped : IO Unit := do
+  let runtime ← IO.FS.createTempDir
+  let pair ← fromSys "group-revival socketpair" (← socketPair 0 2_000)
+  let events ← IO.mkRef #[]
+  let server ← IO.asTask (serveGroupRevival pair.guard events) Task.Priority.dedicated
+  let client ← Process.Guard.Client.Client.ofDescriptor pair.child
+  let app ← IO.appPath
+  let parentGroup ← getpgrp
+  let moved ← IO.Promise.new
+  let revived ← IO.Promise.new
+  let output ← IO.mkRef ""
+  let spec : Spec := {
+    environmentPolicy := fixtureEnvironmentPolicy
+    childHost := app
+    command := #[app.toString, "--managed-child-group-revival", toString parentGroup]
+    cwd := runtime
+    runtimeDirectory := runtime
+    stdoutLog := runtime / "stdout.bin"
+    stderrLog := runtime / "stderr.bin"
+    startupTimeoutMs := 2_000
+    termTimeoutMs := 40
+    killTimeoutMs := 40
+    drainTimeoutMs := 2_000
+    stdoutSink := some fun bytes => do
+      let previous ← output.get
+      let next := previous ++ String.fromUTF8! bytes
+      output.set next
+      if !previous.contains "moved\n" && next.contains "moved\n" then moved.resolve ()
+      if !previous.contains "revived\n" && next.contains "revived\n" then revived.resolve ()
+  }
+  let managed ← match ← ({ client } : Launcher).launch spec with
+    | .ok managed => pure managed
+    | .error error => fail s!"group-revival workload did not launch: {repr error}"
+  try
+    awaitPromise moved "group-revival root did not leave its original group"
+    match ← managed.terminate with
+    | .error (.registrar (.remainedAlive _)) => pure ()
+    | .error error => fail s!"unreaped root changed bounded failure: {repr error}"
+    | .ok _ => fail "unreaped root was published complete"
+    let retained ← managed.snapshot
+    expectEq retained.phase .released "unreaped root lost registration custody"
+    expect (!retained.uncertain) "bounded root wait poisoned retained custody"
+    match ← managed.writeStdin (ByteArray.empty.push 1) with
+    | .ok () => pure ()
+    | .error error => fail s!"group-revival command failed: {repr error}"
+    awaitPromise revived "original root did not recreate the same group"
+    let completion ← match ← managed.terminateChecked with
+      | .ok completion => pure completion
+      | .error error => fail s!"revived group did not settle: {repr error}"
+    expect (completion.result.exitCode != 0) "revived root exited without exact-group signal"
+    awaitTask server
+    expectEq (← events.get).size 6 "group-revival retry changed the guarded sequence"
+  finally
+    discard <| managed.closeStdin
+    discard <| managed.await
+    discard <| client.close
+    closeIgnoringErrors pair.guard
+    discard <| IO.wait server
+    IO.FS.removeDirAll runtime
+
 def testRemainedAliveRetainsRetryAuthority : IO Unit := do
   let runtime ← IO.FS.createTempDir
   let pair ← fromSys "socketpair" (← socketPair 0 2_000)
@@ -942,9 +1055,6 @@ def testSinkFailureContainsAfterPersisting : IO Unit := do
     | .ok managed => pure managed
     | .error error => fail s!"sink-failure child did not launch: {repr error}"
   awaitTrue "injected pump failure" sinkFailed
-  -- The sink records before `runPump` enters guarded containment. Give that
-  -- dedicated task time to consume the immediate RELEASE 0 before awaiting the
-  -- deliberately slow root child.
   IO.sleep 100
   match ← managed.await with
   | .error (.pump .stdout detail) =>
@@ -1186,7 +1296,7 @@ def testPostExitStdinCloseFailureIsRetryable : IO Unit := do
   closeIgnoringErrors pair.guard
   IO.FS.removeDirAll runtime
 
-def testCloseStdinFailureRetainsRetryAuthority : IO Unit := do
+def testCloseStdinFailureRetainsRetryAuthority (afterDup : Bool := false) : IO Unit := do
   let runtime ← IO.FS.createTempDir
   let pair ← fromSys "socketpair" (← socketPair 0 2_000)
   let events ← IO.mkRef #[]
@@ -1210,7 +1320,9 @@ def testCloseStdinFailureRetainsRetryAuthority : IO Unit := do
     hooks := {
       closeStdinHandle := fun handle => do
         closeAttempts.modify (· + 1)
-        if (← closeAttempts.get) == 1 then pure (.error Errno.io)
+        if (← closeAttempts.get) == 1 then
+          if afterDup then discard <| fromSys "close before injected late error" (← closeWriteHandle handle)
+          pure (.error Errno.io)
         else closeWriteHandle handle
     }
   }
@@ -1228,6 +1340,8 @@ def testCloseStdinFailureRetainsRetryAuthority : IO Unit := do
         "pending stdin close did not poison later writes"
   | .error error => fail s!"pending stdin write changed: {repr error}"
   | .ok () => fail "write reopened stdin after a failed close"
+  let decoy ← IO.FS.Handle.mk (runtime / "decoy.bin") .write
+  decoy.write "before retry\n".toUTF8
   match ← managed.closeStdin with
   | .ok () => pure ()
   | .error error => fail s!"retained stdin close did not recover: {repr error}"
@@ -1236,9 +1350,13 @@ def testCloseStdinFailureRetainsRetryAuthority : IO Unit := do
   | .error error => fail s!"successful stdin close was not idempotent: {repr error}"
   expectEq (← closeAttempts.get) 2
     "idempotent stdin close retried the native half-close"
+  decoy.write "after retry\n".toUTF8
+  decoy.flush
+  expectEq (← IO.FS.readFile (runtime / "decoy.bin")) "before retry\nafter retry\n"
+    "stdin retry consumed an unrelated descriptor"
   let result ←
-    match ← managed.await with
-    | .ok result => pure result
+    match ← managed.awaitChecked with
+    | .ok completion => pure completion.result
     | .error error => fail s!"stdin-close child cleanup failed: {repr error}"
   expectEq result.exitCode 31 "stdin retry did not deliver EOF to the child"
   expectEq (← events.get).size 4 "stdin retry changed guard cleanup"
@@ -1279,6 +1397,33 @@ def testStderrOpenFailureCreatesNoProcess : IO Unit := do
   discard <| client.close
   closeIgnoringErrors pair.guard
   IO.FS.removeDirAll runtime
+
+def testLocalRootSignalUsesExclusiveWaitCustody : IO Unit := do
+  let child ← IO.Process.spawn {
+    cmd := "/bin/sleep"
+    args := #["30"]
+    stdin := .piped
+    stdout := .null
+    stderr := .null
+  }
+  let (stdin, child) ← child.takeStdin
+  discard <| fromSys "close local test stdin" (← closeWriteHandle stdin)
+  let calls ← IO.mkRef 0
+  let invoke : {α : Type} → RootEffects.Operation α → IO α := fun operation => do
+    match operation with
+    | .kill pid =>
+        calls.modify (· + 1)
+        RootEffects.invoke (.kill pid)
+    | .wait child => RootEffects.invoke (.wait child)
+    | .poll child => RootEffects.invoke (.poll child)
+  discard <| (RootEffects.signalLocal none child.pid).interpret invoke
+  let observation ← match ← RootEffects.waitChecked child with
+    | .ok observation => pure observation
+    | .error error => fail s!"reap local signal test child: {error}"
+  expectEq observation.exitCode 137 "local direct-child signal did not deliver SIGKILL"
+  expectEq (← calls.get) 1 "live local authority did not issue exactly one signal"
+  discard <| (RootEffects.signalLocal (some observation) child.pid).interpret invoke
+  expectEq (← calls.get) 1 "reaped local authority attempted a reusable-PID signal"
 
 def testRetainedLaunchClosesExactStdinOwner : IO Unit := do
   let runtime ← IO.FS.createTempDir
@@ -1333,10 +1478,18 @@ def testRetainedLaunchClosesExactStdinOwner : IO Unit := do
     "failed stdin settlement replayed runtime-directory cleanup"
 
   allowStdinClose.set true
-  match ← owner.close with
-  | .error error =>
-      fail s!"retained launch stdin retry did not recover: {repr error}"
-  | .ok () => pure ()
+  let firstClose ← IO.asTask owner.closeChecked Task.Priority.dedicated
+  let secondClose ← IO.asTask owner.closeChecked Task.Priority.dedicated
+  let first ← match ← IO.ofExcept (← IO.wait firstClose) with
+    | .error error => fail s!"retained launch stdin retry did not recover: {repr error}"
+    | .ok completion => pure completion
+  let second ← match ← IO.ofExcept (← IO.wait secondClose) with
+    | .error error => fail s!"concurrent retained launch close failed: {repr error}"
+    | .ok completion => pure completion
+  expectEq first.root.pid second.root.pid "concurrent retained close changed root identity"
+  expectEq first.root.exitCode second.root.exitCode "concurrent retained close changed reaping result"
+  expectEq first.stdout.log second.stdout.log "concurrent retained close changed stdout ownership"
+  expectEq first.stderr.log second.stderr.log "concurrent retained close changed stderr ownership"
   expectEq (← stdinCloseAttempts.get) 3
     "retained launch stdin retry did not consume its exact handle"
   expectEq (← runtimeCloseAttempts.get) 1
@@ -1448,14 +1601,17 @@ def runTests : IO Unit := do
   testRealLaunchAndRawPumps
   testTransientNixEnvironmentIsFilteredAtSpawn
   testTerminationReapsRootDuringGroupProof
+  testGroupRevivalRetainsCustodyUntilRootReaped
   testRemainedAliveRetainsRetryAuthority
   testSinkFailureContainsAfterPersisting
   testTryAwaitResumesAfterDrainTimeout
   testRuntimeDirectoryCloseErrorIsOneShot
   testPostExitStdinCloseFailureIsRetryable
   testCloseStdinFailureRetainsRetryAuthority
+  testCloseStdinFailureRetainsRetryAuthority true
   testStderrOpenFailureCreatesNoProcess
   testRetainedLaunchClosesExactStdinOwner
+  testLocalRootSignalUsesExclusiveWaitCustody
   testRetainedLaunchRemovesOrphanReadyTemporary
   IO.println "Managed-process tests passed"
 
@@ -1472,6 +1628,10 @@ def main (arguments : List String) : IO UInt32 :=
   | ["--managed-child"] => Process.Test.Managed.runManagedChild
   | ["--managed-child-slow"] => Process.Test.Managed.runManagedChild true
   | ["--managed-child-stdin-eof"] => Process.Test.Managed.runStdinEofChild
+  | ["--managed-child-group-revival", parentGroup] =>
+      match parentGroup.toNat? with
+      | some group => Process.Test.Managed.runGroupRevivalChild (UInt32.ofNat group)
+      | none => pure 2
   | ["--managed-child-nix-environment"] =>
       Process.Test.Managed.runNixEnvironmentProbeChild
   | ["--managed-child-marker", marker] =>

@@ -5,6 +5,10 @@ public import ProcessGuard.Posix
 public import ProcessGuard.Protocol
 public import ProcessGuard.Registry
 public import ProcessGuard.SupervisorInvariants
+public import ProcessGuard.GroupEffects
+public import ProcessGuard.Replies
+public import ProcessGuard.CustodyEffects
+public import ProcessGuard.ControlEffects
 
 public section
 
@@ -48,7 +52,8 @@ inductive StopReason where
   | internalError
 deriving Repr, BEq
 
-private structure SupervisorState where
+structure SupervisorState where
+  private mk ::
   daemonPid : Pid
   daemonGroupHandle : Fd
   daemonStatus : Option WaitStatus := none
@@ -60,13 +65,22 @@ private structure SupervisorState where
   invalidOperationLeasesReported : Bool := false
   registrations : RegistrationInventory daemonPid
 
-private structure Stop where
+def SupervisorState.initial (daemonPid : Pid) (daemonGroupHandle controlFd : Fd)
+    (guardPgid : Pid) (heartbeatTimeout : UInt64) (retireRequest operationLeases : Option String) :
+    SupervisorState := {
+  daemonPid
+  daemonGroupHandle
+  controlFd
+  heartbeat := .configured heartbeatTimeout
+  retireRequest
+  operationLeases
+  registrations := .empty guardPgid daemonPid
+}
+
+structure Stop where
+  private mk ::
   reason : StopReason
   state : SupervisorState
-
-private inductive ControlResult where
-  | continue (state : SupervisorState)
-  | fatal (state : SupervisorState)
 
 private inductive ConsumeResult where
   | consumed (state : SupervisorState)
@@ -75,204 +89,21 @@ private inductive ConsumeResult where
 
 private def sendResponse
     (state : SupervisorState) (response : Response) : IO Bool := do
-  match ← Posix.writeAll state.controlFd response.encode with
-  | .ok () => pure true
-  | .error _ => pure false
-
-private def respond
-    (state : SupervisorState) (response : Response) : IO ControlResult := do
-  if ← sendResponse state response then
-    pure (.continue state)
-  else
-    pure (.fatal state)
-
-private def reject (state : SupervisorState) (error : Errno) : IO ControlResult :=
-  respond state (.error error.toNat)
-
-private def processGroupForbidden
-    (state : SupervisorState) (group : ProcessGroupId) : Bool :=
-  state.registrations.isForbidden group
-
-private def rejectOwnershipError
-    (state : SupervisorState) : OwnershipError → IO ControlResult
-  | .forbidden => reject state Errno.permissionDenied
-  | .registry .full => reject state Errno.noSpace
-  | .registry .notFound => reject state Errno.notFound
-  | .registry .duplicate => reject state Errno.alreadyExists
-
-private def rejectRegistrationInventoryError
-    (state : SupervisorState) : RegistrationInventoryError → IO ControlResult
-  | .tokenExhausted => reject state Errno.overflow
-  | .ownership error => rejectOwnershipError state error
-
-private def handleRegister
-    (state : SupervisorState) (group : ProcessGroupId) : IO ControlResult := do
-  if processGroupForbidden state group then
-    reject state Errno.permissionDenied
-  else if state.registrations.containsGroup group then
-    reject state Errno.alreadyExists
-  else
-    -- Reject an exhausted frontier before acquiring a pidfd. `register`
-    -- reconstructs the same token under the inventory's private proof state.
-    match state.registrations.nextToken? with
-    | none => reject state Errno.overflow
-    | some _ =>
-        match ← Posix.openProcessGroupLeader group.value with
-        | .error error => reject state error
-        | .ok leaderHandle =>
-            match state.registrations.register group leaderHandle with
-            | .error error =>
-                closeQuietly leaderHandle
-                rejectRegistrationInventoryError state error
-            | .ok (token, registrations) =>
-                respond { state with registrations } (.registered token)
-
-private def handleConfirm
-    (state : SupervisorState) (token : RegistrationToken) : IO ControlResult := do
-  match state.registrations.findToken? token with
-  | none => reject state Errno.notFound
-  | some entry =>
-      match entry.phase with
-      | .confirmed => respond state .ok
-      | .tentative =>
-          match state.registrations.confirm token with
-          | .error error => rejectOwnershipError state error
-          | .ok registrations => respond { state with registrations } .ok
-
-private inductive RemoveCloseResult where
-  | ok (state : SupervisorState)
-  | closeFailed (state : SupervisorState)
-  | error (error : OwnershipError)
-
-private def removeAndClose
-    (state : SupervisorState) (token : RegistrationToken) :
-    IO RemoveCloseResult := do
-  match state.registrations.remove token with
-  | .error error => pure (.error error)
-  | .ok (entry, registrations) =>
-      let state := { state with registrations }
-      match ← Posix.close entry.leaderHandle with
-      | .ok () => pure (.ok state)
-      | .error _ =>
-          -- close(2) may consume the fd even when reporting failure.  The
-          -- entry is removed before the one allowed close attempt, so this
-          -- generation can never act on a reused descriptor number.
-          pure (.closeFailed state)
-
-private def handleAbort
-    (state : SupervisorState) (token : RegistrationToken) : IO ControlResult := do
-  match state.registrations.findToken? token with
-  | none => reject state Errno.notFound
-  | some entry =>
-      match entry.phase with
-      | .confirmed => reject state Errno.permissionDenied
-      | .tentative =>
-          match ← removeAndClose state token with
-          | .ok state => respond state .ok
-          | .closeFailed state => pure (.fatal state)
-          | .error error => rejectOwnershipError state error
-
-private def handleSignal
-    (state : SupervisorState)
-    (token : RegistrationToken)
-    (signal : ManagedSignal) : IO ControlResult := do
-  match state.registrations.findToken? token with
-  | none => reject state Errno.notFound
-  | some entry =>
-      match entry.phase with
-      | .tentative => reject state Errno.permissionDenied
-      | .confirmed =>
-          let nativeSignal := match signal with
-            | .term => GroupSignal.term
-            | .kill => GroupSignal.kill
-          match ← Posix.signalPidfdGroup entry.leaderHandle nativeSignal with
-          | .ok () => respond state .ok
-          | .error error =>
-              if error == Errno.noSuchProcess then respond state .ok
-              else reject state error
-
-private def handleRelease
-    (state : SupervisorState) (token : RegistrationToken) : IO ControlResult := do
-  match state.registrations.findToken? token with
-  | none => reject state Errno.notFound
-  | some entry =>
-      match entry.phase with
-      | .tentative => reject state Errno.permissionDenied
-      | .confirmed =>
-          match ← Posix.pidfdGroupIsAlive entry.leaderHandle with
-          | .error error => reject state error
-          | .ok true => respond state (.release true)
-          | .ok false =>
-              match ← removeAndClose state token with
-              | .ok state => respond state (.release false)
-              | .closeFailed state => pure (.fatal state)
-              | .error error => rejectOwnershipError state error
-
-private def handleRequest
-    (state : SupervisorState) (request : Request) : IO ControlResult := do
-  match request with
-  | .ping =>
-      match ← Posix.monotonicMilliseconds with
-      | .error _ => pure (.fatal state)
-      | .ok now =>
-          match state.heartbeat.renew now with
-          | .error _ => pure (.fatal state)
-          | .ok heartbeat =>
-              if !(← sendResponse state .ok) then
-                pure (.fatal state)
-              else
-                pure (.continue { state with heartbeat })
-  | .register group => handleRegister state group
-  | .confirm token => handleConfirm state token
-  | .abort token => handleAbort state token
-  | .signal token signal => handleSignal state token signal
-  | .release token => handleRelease state token
-
-private def handleFrame
-    (state : SupervisorState) (frame : ByteArray) : IO ControlResult := do
-  match parseRequestBytes frame with
-  | .error _ => reject state Errno.invalidArgument
-  | .ok request => handleRequest state request
-
-private partial def handleFrames
-    (frames : Array ByteArray) (index : Nat) (state : SupervisorState) :
-    IO ControlResult := do
-  match frames[index]? with
-  | some frame =>
-    match ← handleFrame state frame with
-    | .fatal state => pure (.fatal state)
-    | .continue state => handleFrames frames (index + 1) state
-  | none => pure (.continue state)
+  pure (← (SendEffects.program state.controlFd response).interpret SendEffects.invoke).val
 
 private def consumeControl (state : SupervisorState) : IO ConsumeResult := do
-  let remaining := controlBufferSize - state.framer.pendingSize
-  if remaining == 0 then
-    discard <| sendResponse state (.error Errno.messageTooLarge.toNat)
-    pure (.fatal state)
-  else
-    match ← Posix.read state.controlFd (natToUInt32 remaining) with
-    | .error error =>
-        if error == Errno.interrupted then
-          pure (.consumed state)
-        else
-          pure (.fatal state)
-    | .ok bytes =>
-        if bytes.isEmpty then
-          pure (.eof state)
-        else
-          let fed := state.framer.feed bytes
-          let state := { state with framer := fed.framer }
-          match ← handleFrames fed.frames 0 state with
-          | .fatal state => pure (.fatal state)
-          | .continue state =>
-              match fed.error with
-              | none => pure (.consumed state)
-              | some .frameTooLarge =>
-                  discard <| sendResponse state (.error Errno.messageTooLarge.toNat)
-                  pure (.fatal state)
-              | some .embeddedNul =>
-                  discard <| sendResponse state (.error Errno.invalidArgument.toNat)
-                  pure (.fatal state)
+  let result ← ControlEffects.Receive.run state.controlFd
+    ⟨⟨state.heartbeat, state.registrations⟩, state.framer⟩
+  pure <| match result.val with
+    | .consumed next => .consumed { state with
+        heartbeat := next.control.heartbeat, registrations := next.control.registrations,
+        framer := next.framer }
+    | .eof next => .eof { state with
+        heartbeat := next.control.heartbeat, registrations := next.control.registrations,
+        framer := next.framer }
+    | .fatal next => .fatal { state with
+        heartbeat := next.control.heartbeat, registrations := next.control.registrations,
+        framer := next.framer }
 
 private def reapDaemon
     (state : SupervisorState) : IO (Except Errno (Bool × SupervisorState)) := do
@@ -338,54 +169,66 @@ private def inspectRetirement
               "process-guard: invalid operation lease directory; retirement remains pending"
           pure (none, { state with invalidOperationLeasesReported := true })
 
-private partial def superviseLoop (state : SupervisorState) : IO Stop := do
+def superviseStep (state : SupervisorState) : IO (Sum Stop SupervisorState) := do
   let signal ← Posix.caughtSignal
   if signal != 0 then
-    pure { reason := .signal signal, state }
+    pure (.inl { reason := .signal signal, state })
   else
     match ← reapDaemon state with
-    | .error _ => pure { reason := .internalError, state }
-    | .ok (true, state) => pure { reason := .daemonExit, state }
+    | .error _ => pure (.inl { reason := .internalError, state })
+    | .ok (true, state) => pure (.inl { reason := .daemonExit, state })
     | .ok (false, state) =>
         let (retirement, state) ← inspectRetirement state
         match retirement with
-        | some reason => pure { reason, state }
+        | some reason => pure (.inl { reason, state })
         | none =>
             match ← heartbeatPollTimeout state with
-            | .error _ => pure { reason := .internalError, state }
+            | .error _ => pure (.inl { reason := .internalError, state })
             | .ok (pollTimeout, deadlineReached) =>
                 let deadlineBeforePoll := state.heartbeat.deadlineMs
                 match ← Posix.pollOne state.controlFd pollTimeout with
                 | .error error =>
                     if error == Errno.interrupted then
-                      superviseLoop state
+                      pure (.inr state)
                     else
-                      pure { reason := .internalError, state }
+                      pure (.inl { reason := .internalError, state })
                 | .ok events =>
                     if !events.readable && !events.hangup &&
                         !events.error && !events.invalid then
                       if deadlineReached then
-                        pure { reason := .heartbeatTimeout, state }
+                        pure (.inl { reason := .heartbeatTimeout, state })
                       else
-                        superviseLoop state
+                        pure (.inr state)
                     else if events.error || events.invalid then
-                      pure { reason := .protocolError, state }
+                      pure (.inl { reason := .protocolError, state })
                     else if events.readable || events.hangup then
                       match ← consumeControl state with
-                      | .fatal state => pure { reason := .protocolError, state }
+                      | .fatal state => pure (.inl { reason := .protocolError, state })
                       | .eof state =>
                           match ← daemonExitAfterEof 5 state with
-                          | .error _ => pure { reason := .internalError, state }
-                          | .ok (some state) => pure { reason := .daemonExit, state }
-                          | .ok none => pure { reason := .controlEof, state }
+                          | .error _ => pure (.inl { reason := .internalError, state })
+                          | .ok (some state) => pure (.inl { reason := .daemonExit, state })
+                          | .ok none => pure (.inl { reason := .controlEof, state })
                       | .consumed state =>
                           if deadlineReached &&
                               state.heartbeat.deadlineMs == deadlineBeforePoll then
-                            pure { reason := .heartbeatTimeout, state }
+                            pure (.inl { reason := .heartbeatTimeout, state })
                           else
-                            superviseLoop state
+                            pure (.inr state)
                     else
-                      superviseLoop state
+                      pure (.inr state)
+
+inductive SuperviseOperation : Type → Type where
+  | step (state : SupervisorState) : SuperviseOperation (Sum Stop SupervisorState)
+
+def superviseInvoke : {α : Type} → SuperviseOperation α → IO α
+  | _, .step state => superviseStep state
+
+def superviseMachine : Process.Effect.Machine SuperviseOperation SupervisorState Stop where
+  step state := .call (.step state) .done
+
+private def superviseLoop (state : SupervisorState) : IO Stop := do
+  pure (← superviseMachine.interpret superviseInvoke state).val
 
 private def supervise
     (state : SupervisorState) (startupTimeoutMs : UInt64) : IO Stop := do
@@ -432,8 +275,17 @@ private def signalTargets (state : SupervisorState) (signal : GroupSignal) : IO 
   signalOnePidfdGroup "daemon group" state.registrations.daemonPgid
     state.daemonGroupHandle signal
   for entry in state.registrations.confirmed do
-    signalOnePidfdGroup "registered group" entry.processGroup.value
-      entry.leaderHandle signal
+    let kind : ManagedSignal := match signal with
+      | .term => .term
+      | .kill => .kill
+    let sent ← (GroupEffects.signalProgram state.registrations entry.token kind).interpret
+      GroupEffects.invoke
+    match sent.val with
+    | .ok () => pure ()
+    | .error error =>
+        reportErrno
+          ("process-guard: could not signal registered group " ++ toString entry.processGroup.value)
+          error
 
 /-- Tentative registrations are discarded on every guard stop without signal. -/
 private def closeTentativeGroups (state : SupervisorState) : IO Unit := do
@@ -731,15 +583,8 @@ private def runOwnedGeneration
                       poisonUnboundGeneration credentialDirectory lifetimeLock
                   | .ok daemonGroupHandle =>
                       let guardPgid ← Posix.getpgrp
-                      let initial : SupervisorState := {
-                        daemonPid
-                        daemonGroupHandle
-                        controlFd := sockets.guard
-                        heartbeat := .configured (natToUInt64 options.heartbeatTimeoutMs)
-                        retireRequest := options.retireRequest
-                        operationLeases := options.operationLeases
-                        registrations := .empty guardPgid daemonPid
-                      }
+                      let initial := SupervisorState.initial daemonPid daemonGroupHandle sockets.guard guardPgid
+                        (natToUInt64 options.heartbeatTimeoutMs) options.retireRequest options.operationLeases
                       let stop ← supervise initial
                         (natToUInt64 options.startupHeartbeatTimeoutMs)
                       closeQuietly stop.state.controlFd

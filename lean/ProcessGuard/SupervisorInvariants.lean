@@ -401,6 +401,42 @@ def remove
           (fun retained => retained.toNat < inventory.nextRegistrationToken)
           inventory.retainedBelowFrontier changed))
 
+/-- Retirement returns exactly the entry selected before the native absence probe. -/
+theorem remove_returns_lookup
+    (inventory remaining : RegistrationInventory daemonPid)
+    (token : RegistrationToken) (removed : BoundProcessGroup)
+    (success : inventory.remove token = .ok (removed, remaining)) :
+    inventory.findToken? token = some removed := by
+  unfold remove at success
+  split at success
+  · contradiction
+  · rename_i entry groups ownership
+    cases success
+    unfold OwnedGroups.remove at ownership
+    split at ownership
+    · contradiction
+    · rename_i entry registry removal
+      cases ownership
+      exact GroupRegistry.remove_returns_lookup _ _ _ _ removal
+
+/-- Retirement clears the authority lookup without rewinding the token frontier. -/
+theorem remove_token_absent
+    (inventory remaining : RegistrationInventory daemonPid)
+    (token : RegistrationToken) (removed : BoundProcessGroup)
+    (success : inventory.remove token = .ok (removed, remaining)) :
+    remaining.findToken? token = none := by
+  unfold remove at success
+  split at success
+  · contradiction
+  · rename_i entry groups ownership
+    cases success
+    unfold OwnedGroups.remove at ownership
+    split at ownership
+    · contradiction
+    · rename_i entry registry removal
+      cases ownership
+      exact GroupRegistry.remove_token_absent _ _ _ _ removal
+
 theorem daemon_identity (inventory : RegistrationInventory daemonPid) :
     inventory.daemonPgid = daemonPid :=
   inventory.daemonGroupIsLeader
@@ -452,6 +488,48 @@ theorem register_uses_frontier
   cases success
   exact registrationToken_toNat_of_created
     inventory.nextRegistrationToken token created
+
+/-- Acknowledged REGISTER retains exactly the acquired descriptor in tentative custody. -/
+theorem register_exact_entry (inventory next : RegistrationInventory daemonPid)
+    (group : ProcessGroupId) (leaderHandle : UInt32) (token : RegistrationToken)
+    (success : inventory.register group leaderHandle = .ok (token, next)) :
+    next.findToken? token = some ⟨token, group, leaderHandle, .tentative⟩ := by
+  unfold register at success
+  split at success
+  · contradiction
+  · rename_i actual created
+    dsimp only at success
+    split at success
+    · contradiction
+    · rename_i groups registered
+      cases success
+      have added := OwnedGroups.register_values _ _ _ registered
+      simp only [findToken?, OwnedGroups.findToken?, GroupRegistry.findToken?_eq_find]
+      rw [added, List.find?_append]
+      have absent : inventory.ownedGroups.registry.values.find?
+          (fun entry => entry.token == token) = none := by
+        apply List.find?_eq_none.mpr
+        intro entry member
+        simp [inventory.frontier_token_is_not_retained entry member token created]
+      simp [absent]
+
+/-- CONFIRM retains the original token, PGID, and pidfd while enabling signaling. -/
+theorem confirm_exact_entry (inventory next : RegistrationInventory daemonPid)
+    (token : RegistrationToken) (entry : BoundProcessGroup)
+    (lookup : inventory.findToken? token = some entry)
+    (success : inventory.confirm token = .ok next) :
+    next.findToken? token = some { entry with phase := .confirmed } := by
+  unfold confirm at success
+  split at success
+  · contradiction
+  · rename_i groups changed
+    cases success
+    unfold OwnedGroups.confirm at changed
+    split at changed
+    · contradiction
+    · rename_i registry confirmed
+      cases changed
+      exact GroupRegistry.confirm_exact_entry _ _ _ _ lookup confirmed
 
 theorem confirm_preserves_frontier
     (inventory next : RegistrationInventory daemonPid)
