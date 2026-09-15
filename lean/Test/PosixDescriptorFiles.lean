@@ -147,6 +147,10 @@ private def testBoundedRegularInputAllowsEmpty : IO Unit :=
     expectEq size 0 "empty bounded regular input reported a nonzero size"
     expectEq identity expectedIdentity
       "empty bounded regular input changed descriptor identity"
+    let stat ← fromSys "inspect empty bounded regular input" (← statDescriptor input)
+    expect stat.isRegularFile "descriptor metadata did not report a regular file"
+    expectEq stat.sizeBits size "descriptor metadata reported a different size"
+    expectEq stat.identity identity "descriptor metadata reported a different identity"
     let bytes ← fromSys "read empty bounded regular input" (← read input 1)
     expect bytes.isEmpty "empty bounded regular input returned payload bytes"
     closeChecked "close empty bounded regular input" input

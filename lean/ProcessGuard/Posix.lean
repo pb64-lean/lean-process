@@ -611,6 +611,10 @@ private def fstat (descriptor : Fd) : IO (SysResult StatSnapshot) := do
   | .error error => pure (.error error)
   | .ok values => pure (decodeStat values)
 
+/-- Read the current metadata of an open descriptor. -/
+def statDescriptor (descriptor : Fd) : IO (SysResult StatSnapshot) :=
+  fstat descriptor
+
 private def fstatAt
     (directory : Fd) (name : String) (flags : Int32) :
     IO (SysResult StatSnapshot) := do
