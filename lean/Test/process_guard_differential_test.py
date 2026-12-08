@@ -73,11 +73,14 @@ def _record_fatal_response(
         raise RuntimeError(f"unexpected response after fatal frame: {trailing!r}")
 
 
-def _edge_helper(mode: str, directory: Path, expected_protocol: str) -> int:
-    control_fd = int(os.environ["PROCESS_GUARD_FD"])
+def _edge_helper(
+    mode: str,
+    directory: Path,
+    expected_protocol: str,
+    control: socket.socket,
+) -> int:
     if os.environ.get("PROCESS_GUARD_PROTOCOL") != expected_protocol:
         return 91
-    control = socket.socket(fileno=control_fd)
     control.settimeout(20)
     (directory / "daemon-started").write_text("yes\n")
 
@@ -548,5 +551,7 @@ class DifferentialEdgeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "--edge-helper":
-        raise SystemExit(_edge_helper(sys.argv[2], Path(sys.argv[3]), sys.argv[4]))
+        # Let process exit close the control socket for normal daemon exits.
+        control = socket.socket(fileno=int(os.environ["PROCESS_GUARD_FD"]))
+        os._exit(_edge_helper(sys.argv[2], Path(sys.argv[3]), sys.argv[4], control))
     unittest.main()

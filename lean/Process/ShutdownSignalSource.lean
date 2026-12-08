@@ -83,9 +83,7 @@ private theorem body_retains
   | ok value =>
     cases value
     simp only [resultEq] at rest
-    obtain ⟨doneAt, ignored, first, final⟩ := (io .server).bind_inv rest
-    cases ((io .server).pure_inv first).2
-    cases ((io .server).pure_inv final).2
+    cases ((io .server).pure_inv rest).2
     exact kept
   | error error =>
     simp only [resultEq] at rest
@@ -198,9 +196,7 @@ private theorem body_signal_entry
     | ok value =>
       cases value
       simp only [resultEq] at continued
-      rcases native.bind_inv continued with reporting | ⟨doneAt, ignored, completed, final⟩
-      · exact False.elim (native.pure_inv reporting)
-      · exact False.elim (native.pure_inv final)
+      exact False.elim (native.pure_inv continued)
     | error error =>
       simp only [resultEq] at continued
       rcases native.bind_inv continued with reporting | ⟨doneAt, ignored, completed, final⟩

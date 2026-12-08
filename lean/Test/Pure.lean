@@ -328,20 +328,23 @@ theorem registry_removal_returns_the_exact_bound_entry :
     | _, _, _, _, _, _ => false) = true := by
   native_decide
 
+private def fullRegistryRejectsDuplicateGroup : Bool :=
+  match fillRegistry maxRegisteredGroups 2 {} with
+  | .error _ => false
+  | .ok full =>
+      full.size == maxRegisteredGroups &&
+      (match ProcessGroupId.ofNat? 2, RegistrationToken.ofNat? 5000 with
+      | some existing, some freshToken =>
+          let duplicate : BoundProcessGroup := {
+            token := freshToken, processGroup := existing, leaderHandle := 99
+          }
+          match full.add duplicate with
+          | .error .duplicate => true
+          | _ => false
+      | _, _ => false)
+
 theorem registry_is_bounded_and_duplicate_groups_are_rejected :
-    (match fillRegistry maxRegisteredGroups 2 {} with
-    | .error _ => false
-    | .ok full =>
-        full.size == maxRegisteredGroups &&
-        (match ProcessGroupId.ofNat? 2, RegistrationToken.ofNat? 5000 with
-        | some existing, some freshToken =>
-            let duplicate : BoundProcessGroup := {
-              token := freshToken, processGroup := existing, leaderHandle := 99
-            }
-            match full.add duplicate with
-            | .error .duplicate => true
-            | _ => false
-        | _, _ => false)) = true := by
+    fullRegistryRejectsDuplicateGroup = true := by
   native_decide
 
 end ProcessGuard.Test

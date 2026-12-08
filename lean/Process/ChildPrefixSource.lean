@@ -316,7 +316,7 @@ structure SourceBoundary (io : MonadSemantics IO ResourceState)
     ∃ cached, Run atomic partialAtomic exceptions released closeHandle
       ⟨published, some (.piped child), none⟩ ⟨current, some active, cached⟩
 
-def control_from_source (names : ResourceNames)
+theorem control_from_source (names : ResourceNames)
     (io : MonadSemantics IO ResourceState) (childIO : MonadSemantics IO State)
     (atomic : MonadSemantics (Std.AtomicT (Option StdinEffects.ChildState) IO) State)
     (partialIO : PrefixSemantics IO childIO)
@@ -345,7 +345,7 @@ def control_from_source (names : ResourceNames)
   unlock := leave
 }
 
-def read_control_from_source (names : ResourceNames)
+theorem read_control_from_source (names : ResourceNames)
     (io : MonadSemantics IO ResourceState) (childIO : MonadSemantics IO State)
     (atomic : MonadSemantics (Std.AtomicT (Option StdinEffects.ChildState) IO) State)
     (partialIO : PrefixSemantics IO childIO)

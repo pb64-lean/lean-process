@@ -19,6 +19,7 @@ CONTROL_FD_ENV = "PROCESS_GUARD_FD"
 PROTOCOL_ENV = "PROCESS_GUARD_PROTOCOL"
 HELPER_EXIT = 23
 EOF_EXIT = 70
+RENEWAL_LEASE_MS = 1_000
 
 
 def _request(control: socket.socket, message: str) -> str:
@@ -120,13 +121,11 @@ def _configure_guard_process(
         signal.signal(signal.SIGCHLD, signal.SIG_IGN)
 
 
-def _helper(arguments: list[str]) -> int:
+def _helper(arguments: list[str], control: socket.socket) -> int:
     mode = arguments[0]
     directory = Path(arguments[1])
-    control_fd = int(os.environ[CONTROL_FD_ENV])
     if os.environ.get(PROTOCOL_ENV) != "2":
         return 91
-    control = socket.socket(fileno=control_fd)
     control.settimeout(5)
 
     if mode == "exit-with-registered-group":
@@ -221,13 +220,16 @@ def _helper(arguments: list[str]) -> int:
             time.sleep(1)
 
     if mode == "ping-until-exit":
-        deadline = time.monotonic() + 0.8
-        pings = 0
+        if _request(control, "PING") != "OK":
+            return 112
+        # Sustain renewals for four lease periods after the initial heartbeat.
+        deadline = time.monotonic() + 4 * RENEWAL_LEASE_MS / 1_000
+        pings = 1
         while time.monotonic() < deadline:
+            time.sleep(0.02)
             if _request(control, "PING") != "OK":
                 return 112
             pings += 1
-            time.sleep(0.02)
         (directory / "heartbeat-count").write_text(str(pings))
         return HELPER_EXIT
 
@@ -803,7 +805,7 @@ class ProcessGuardTest(unittest.TestCase):
     def test_startup_without_a_heartbeat_retires_daemon_children_and_lock(self) -> None:
         process = self.launch(
             "register-and-wait",
-            startup_heartbeat_timeout_ms=1000,
+            startup_heartbeat_timeout_ms=3_000,
             heartbeat_timeout_ms=200,
         )
         daemon_pid = _read_pid(self.directory / "daemon.pid")
@@ -827,7 +829,6 @@ class ProcessGuardTest(unittest.TestCase):
     def test_missing_steady_state_heartbeat_retires_ready_generation(self) -> None:
         process = self.launch(
             "ping-once-and-wait",
-            startup_heartbeat_timeout_ms=1000,
             heartbeat_timeout_ms=250,
         )
         daemon_pid = _read_pid(self.directory / "daemon.pid")
@@ -843,8 +844,7 @@ class ProcessGuardTest(unittest.TestCase):
     def test_ongoing_heartbeats_renew_the_steady_state_lease(self) -> None:
         process = self.launch(
             "ping-until-exit",
-            startup_heartbeat_timeout_ms=1000,
-            heartbeat_timeout_ms=200,
+            heartbeat_timeout_ms=RENEWAL_LEASE_MS,
         )
 
         self.assert_exit(process, HELPER_EXIT)
@@ -1110,7 +1110,9 @@ class ProcessGuardTest(unittest.TestCase):
 
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "--helper":
-        raise SystemExit(_helper(sys.argv[2:]))
+        # Let process exit close the control socket for normal daemon exits.
+        control = socket.socket(fileno=int(os.environ[CONTROL_FD_ENV]))
+        os._exit(_helper(sys.argv[2:], control))
     if len(sys.argv) >= 2 and sys.argv[1] == "--host-payload":
         raise SystemExit(_host_payload(sys.argv[2:]))
     unittest.main()

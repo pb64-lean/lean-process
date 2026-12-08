@@ -82,7 +82,7 @@ theorem completed_singleton_has_frame (io : MonadSemantics IO world)
   subst earlier later
   cases previous
   cases following
-  simp only [List.nil_append, List.cons.injEq, and_true] at split singleton
+  simp only [List.nil_append] at split singleton
   have sameEvent : (⟨β, selected, value⟩ : Event (ControlEffects.Frames.Operation daemonPid)) =
       ⟨_, .dispatch descriptor initial bytes, response⟩ := by
     have same := split.symm.trans singleton

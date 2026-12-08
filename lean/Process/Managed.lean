@@ -2069,6 +2069,7 @@ private def settlePumps
       pure (.error (.process "settle retained launch pumps"
         "the launch failed before both proof-bearing pump tasks were published"))
 
+set_option backward.do.legacy true in
 private def settleResources (owner : LaunchCleanupOwner) : IO (Except Error LaunchCompletion) := do
   let child ← owner.resources.settleChild
   let registration ← owner.settleRegistration
@@ -2171,6 +2172,7 @@ def ReadsStderrWorker (semantics : Process.Effect.MonadSemantics IO world)
     (after : world) : Prop :=
   semantics.execute owner.resources.stderrPump.get before (some worker) after
 
+set_option backward.do.legacy true in
 /--
 Join and settle the concrete authority returned by a post-spawn launch
 failure. The original background containment task is joined first; subsequent
@@ -2663,6 +2665,7 @@ def ExecutesTryAwaitBody
 def tryAwaitChecked (handle : Handle) : IO (Except Error (Option Completion)) :=
   handle.operation.atomically handle.tryAwaitBody
 
+set_option backward.do.legacy true in
 private def retainTerminationFailure (handle : Handle)
     (observed : Option (Except IO.Error RootEffects.Observation)) (error : Error) :
     Std.AtomicT OperationState IO Unit := do

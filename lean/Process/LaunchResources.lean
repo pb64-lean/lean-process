@@ -815,9 +815,7 @@ theorem pump_read_prefix_frame (io : MonadSemantics IO ResourceState)
       apply PrefixSemantics.Frames.catching partialIO exceptions catching _ (ResourceAdvance.trans owned)
       · cases sink with
         | none =>
-          exact PrefixSemantics.Frames.bind partialIO _ (ResourceAdvance.trans owned) _ _
-            (PrefixSemantics.Frames.pure partialIO _ (ResourceAdvance.refl owned) _)
-            (fun _ => PrefixSemantics.Frames.pure partialIO _ (ResourceAdvance.refl owned) _)
+          exact PrefixSemantics.Frames.pure partialIO _ (ResourceAdvance.refl owned) _
         | some callback =>
           exact PrefixSemantics.Frames.bind partialIO _ (ResourceAdvance.trans owned) _ _
             (callbacks.sink callback rfl bytes)
@@ -828,9 +826,7 @@ theorem pump_read_prefix_frame (io : MonadSemantics IO ResourceState)
       apply PrefixSemantics.Frames.catching partialIO exceptions catching _ (ResourceAdvance.trans owned)
       · cases endAction with
         | none =>
-          exact PrefixSemantics.Frames.bind partialIO _ (ResourceAdvance.trans owned) _ _
-            (PrefixSemantics.Frames.pure partialIO _ (ResourceAdvance.refl owned) _)
-            (fun _ => PrefixSemantics.Frames.pure partialIO _ (ResourceAdvance.refl owned) _)
+          exact PrefixSemantics.Frames.pure partialIO _ (ResourceAdvance.refl owned) _
         | some callback =>
           exact PrefixSemantics.Frames.bind partialIO _ (ResourceAdvance.trans owned) _ _
             (callbacks.ending callback rfl)

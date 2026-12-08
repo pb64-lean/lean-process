@@ -319,6 +319,7 @@ private def report
     (containmentFailure : Error → IO Unit) (error : Error) : IO Unit := do
   try containmentFailure error catch _ => pure ()
 
+set_option backward.do.legacy true in
 /--
 Bind an exact leader pidfd in tentative guard custody.  This operation never
 enables signaling; callers must revalidate their external identity before
@@ -414,6 +415,7 @@ private def retainedAbort (authority : Authority) :
 def snapshot (tentative : TentativeRegistration) : IO Model.GuardedGroup.State :=
   tentative.authority.custody.atomically get
 
+set_option backward.do.legacy true in
 /-- Enable signaling only after the caller has completed external revalidation. -/
 def confirm (tentative : TentativeRegistration) : IO (Except Error Registration) := do
   let authority := tentative.authority
@@ -448,6 +450,7 @@ def confirm (tentative : TentativeRegistration) : IO (Except Error Registration)
       pure (.error error)
   | .ok registration => pure (.ok registration)
 
+set_option backward.do.legacy true in
 /-- Discard tentative custody.  The guard rejects ABORT after confirmation. -/
 def abort (tentative : TentativeRegistration) : IO (Except Error Unit) := do
   let authority := tentative.authority
@@ -627,6 +630,7 @@ def ExecutesFinishBody (registration : Registration)
     (returned : Except Error Unit) (after : world × Model.GuardedGroup.State) : Prop :=
   semantics.execute (finishBody registration action) before returned after
 
+set_option backward.do.legacy true in
 private def finishReleased
     (registration : Registration)
     (action : IO (Except Error (ReleaseEffects.Released registration.token))) :

@@ -169,6 +169,7 @@ structure Control (io : MonadSemantics IO ResourceState) (partialIO : PrefixSema
   exceptions : ExceptionBoundary (Std.AtomicT Model.GuardedGroup.State IO) custody.memory.atomic
   catching : PrefixCatchBoundary (Std.AtomicT Model.GuardedGroup.State IO) custody.memory.atomic custody.prefixMemory.atomic exceptions
 
+set_option backward.do.legacy true in
 private theorem finish_released_prefix_frame (io : MonadSemantics IO ResourceState) (partialIO : PrefixSemantics IO io)
     (owned : List Fd) (control : Control io partialIO owned)
     (registration : Registration) (separate : registration.ClientProperty (fun client => client.descriptor ∉ owned))

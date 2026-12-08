@@ -232,7 +232,7 @@ structure ExternalCallbacks (io : MonadSemantics IO ResourceState) (partialIO : 
   sink : ∀ callback, sink = some callback → ∀ bytes, partialIO.Frames (ResourceAdvance owned) (callback bytes)
   ending : ∀ callback, endAction = some callback → partialIO.Frames (ResourceAdvance owned) callback
 
-def callbacksFromSource (io : MonadSemantics IO ResourceState) (partialIO : PrefixSemantics IO io)
+theorem callbacksFromSource (io : MonadSemantics IO ResourceState) (partialIO : PrefixSemantics IO io)
     (owned : List Fd) (owner : LaunchCleanupOwner) (child : IO.Process.Child PipedConfig)
     (control : Control io partialIO owned owner child)
     (sink : Option Sink) (endAction : Option (IO Unit)) (contain : IO Unit)
@@ -244,7 +244,7 @@ def callbacksFromSource (io : MonadSemantics IO ResourceState) (partialIO : Pref
   contain := same ▸ control.frame io partialIO owned owner child
 }
 
-def workerStartControl (base : MonadSemantics BaseIO ResourceState) (io : MonadSemantics IO ResourceState)
+theorem workerStartControl (base : MonadSemantics BaseIO ResourceState) (io : MonadSemantics IO ResourceState)
     (partialIO : PrefixSemantics IO io) (scheduler : TaskEffects.StartBoundary base io partialIO)
     (owned : List Fd) (owner : LaunchCleanupOwner) (child : IO.Process.Child PipedConfig)
     (control : Control io partialIO owned owner child) (stream : OutputStream)
@@ -269,7 +269,7 @@ structure PumpPrimitives (names : ResourceNames) (io : MonadSemantics IO Resourc
   sync : ∀ {log before after result}, io.execute (fsync log) before result after → PumpNativeStep names before (.sync log) result after
   close : ∀ {log before after result}, io.execute (ProcessGuard.Posix.close log) before result after → PumpNativeStep names before (.close log) result after
 
-def pumpBoundaryFromSource (names : ResourceNames) (io : MonadSemantics IO ResourceState)
+theorem pumpBoundaryFromSource (names : ResourceNames) (io : MonadSemantics IO ResourceState)
     (partialIO : PrefixSemantics IO io) (runtime : Machine.PrefixLoopBoundary io partialIO)
     (exceptions : ExceptionBoundary IO io) (catching : PrefixCatchBoundary IO io partialIO exceptions)
     (owner : LaunchCleanupOwner) (child : IO.Process.Child PipedConfig)
@@ -300,7 +300,7 @@ def pumpBoundaryFromSource (names : ResourceNames) (io : MonadSemantics IO Resou
         (fun _ => PrefixSemantics.Frames.pure partialIO _ (ResourceAdvance.refl []) ()) before after (partialIO.returned ran)
   }
 
-def workerLaunchResources (names : ResourceNames) (base : MonadSemantics BaseIO ResourceState)
+theorem workerLaunchResources (names : ResourceNames) (base : MonadSemantics BaseIO ResourceState)
     (io : MonadSemantics IO ResourceState) (partialIO : PrefixSemantics IO io)
     (runtime : Machine.PrefixLoopBoundary io partialIO)
     (exceptions : ExceptionBoundary IO io) (catching : PrefixCatchBoundary IO io partialIO exceptions)

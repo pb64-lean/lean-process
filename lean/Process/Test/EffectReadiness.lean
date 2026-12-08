@@ -30,9 +30,9 @@ private def withDirectory (test : Fd → IO Unit) : IO Unit :=
 /-- Replace the pathname after open: the authenticated descriptor still supplies the bytes. -/
 private def pathReplacement : IO Unit := withDirectory fun directory => do
   createReady directory "ready" 4321
-  let invoke : {α : Type} → ReadyEffects.Operation α → IO α := fun operation => do
+  let invoke : {α : Type} → ReadyEffects.Operation α → IO α := fun operation =>
     match operation with
-    | .open dir name =>
+    | .open dir name => do
         let result ← ReadyEffects.invoke (.open dir name)
         match result.val with
         | .error _ => pure result
@@ -56,16 +56,16 @@ private def pathReplacement : IO Unit := withDirectory fun directory => do
 private def descriptorModeChange : IO Unit := withDirectory fun directory => do
   createReady directory "ready" 4321
   let closes ← IO.mkRef (0 : Nat)
-  let invoke : {α : Type} → PrivateInputEffects.Operation α → IO α := fun operation => do
+  let invoke : {α : Type} → PrivateInputEffects.Operation α → IO α := fun operation =>
     match operation with
-    | .openAt dir name =>
+    | .openAt dir name => do
         let result ← PrivateInputEffects.invoke (.openAt dir name)
         match result with
         | .error _ => pure result
         | .ok descriptor =>
             discard <| fromSys (← Native.fchmodRaw descriptor 0o644)
             pure result
-    | .close descriptor =>
+    | .close descriptor => do
         closes.modify (· + 1)
         PrivateInputEffects.invoke (.close descriptor)
     | .stat descriptor => PrivateInputEffects.invoke (.stat descriptor)
@@ -84,9 +84,9 @@ private def shortReads : IO Unit := withDirectory fun directory => do
   let (descriptor, _) ← fromSys (← openPrivateInputAt directory "ready" 128)
   let calls ← IO.mkRef (0 : Nat)
   try
-    let invoke : {α : Type} → ReadyEffects.ReadOperation α → IO α := fun operation => do
+    let invoke : {α : Type} → ReadyEffects.ReadOperation α → IO α := fun operation =>
       match operation with
-      | .read fd maximum =>
+      | .read fd maximum => do
           calls.modify (· + 1)
           read fd (min maximum 1)
     let result ← (ReadyEffects.readMachine descriptor).interpret invoke ByteArray.empty
@@ -104,9 +104,9 @@ private def shortWrites : IO Unit := withDirectory fun directory => do
   let calls ← IO.mkRef (0 : Nat)
   let offsetSeen ← IO.mkRef (0 : Nat)
   try
-    let invoke : {α : Type} → WriteEffects.Operation α → IO α := fun operation => do
+    let invoke : {α : Type} → WriteEffects.Operation α → IO α := fun operation =>
       match operation with
-      | .write fd bytes offset count =>
+      | .write fd bytes offset count => do
           require (fd == descriptor && bytes == payload) "write changed its retained descriptor or payload"
           require (offset == (← offsetSeen.get) && count == bytes.size - offset)
             "write skipped or repeated a byte range"

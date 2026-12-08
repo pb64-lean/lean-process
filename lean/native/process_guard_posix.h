@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-/* Lean 4.31 erases IO's world token at an extern call. */
+/* Lean erases IO's world token at an extern call. */
 LEAN_EXPORT lean_obj_res lean_process_guard_program_name_raw(void);
 LEAN_EXPORT lean_obj_res lean_process_guard_strerror_raw(uint32_t error);
 LEAN_EXPORT lean_obj_res lean_process_guard_umask_raw(uint32_t mode);

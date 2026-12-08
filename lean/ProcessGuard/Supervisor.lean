@@ -147,6 +147,7 @@ private def heartbeatPollTimeout
             let timeout := min remaining (natToUInt64 pollIntervalMs)
             pure (.ok (timeout.toUInt32, false))
 
+set_option backward.do.legacy true in
 private def inspectRetirement
     (state : SupervisorState) : IO (Option StopReason × SupervisorState) := do
   let request ← Posix.inspectRetireRequest state.retireRequest

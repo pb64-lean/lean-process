@@ -787,7 +787,7 @@ theorem directory_history_from_owned (io : MonadSemantics IO ResourceState) (run
       directory_invoke_refines io runtime directory readyName closeDescriptor memory catching native operation before after result executed)
     (initial, .owned) after owned history
 
-def DirectoryControlInvariant.from_history (io : MonadSemantics IO ResourceState) (runtime : Machine.LoopBoundary io)
+theorem DirectoryControlInvariant.from_history (io : MonadSemantics IO ResourceState) (runtime : Machine.LoopBoundary io)
     (directory : Fd) (lease : Nat) (readyName : String) (closeDescriptor : Fd → IO (SysResult Unit))
     (mutex : Std.Mutex (RuntimeDirectoryEffects.CacheState directory readyName))
     (memory : Memory.Boundary (RuntimeDirectoryEffects.CacheState directory readyName) ResourceState io)

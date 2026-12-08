@@ -25,7 +25,6 @@ private theorem bytes_toList_loop (bytes : ByteArray) (offset : Nat) (reversed :
     have listBound : offset < bytes.data.toList.length := bound
     rw [List.drop_eq_getElem_cons listBound]
     simp [ByteArray.get!, bound]
-    rfl
   · rename_i finished
     have listBound : bytes.data.toList.length ≤ offset := by simpa using Nat.le_of_not_lt finished
     rw [List.drop_eq_nil_of_le listBound, List.append_nil]

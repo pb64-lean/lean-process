@@ -1030,7 +1030,7 @@ structure ControlInvariant (names : ResourceNames) (io : MonadSemantics IO Resou
   enter : ∀ before after, locking.enter children before after → ResourceAdvance [] before after
   unlock : ∀ before after, locking.leave children before after → ResourceAdvance [] before after
 
-def ControlInvariant.from_history (names : ResourceNames) (io : MonadSemantics IO ResourceState)
+theorem ControlInvariant.from_history (names : ResourceNames) (io : MonadSemantics IO ResourceState)
     (childIO : MonadSemantics IO State)
     (atomic : MonadSemantics (Std.AtomicT (Option StdinEffects.ChildState) IO) State)
     (locking : LockBoundary io atomic) (children : Std.Mutex (Option StdinEffects.ChildState))
@@ -1080,7 +1080,7 @@ structure ReadControlInvariant (names : ResourceNames) (io : MonadSemantics IO R
     ∀ child, state = some child → ActiveValid names pid identity lease world child
   unlock : ∀ before after, memory.leave mutex before after → ResourceAdvance [] before after
 
-def ReadControlInvariant.from_history (names : ResourceNames) (io : MonadSemantics IO ResourceState)
+theorem ReadControlInvariant.from_history (names : ResourceNames) (io : MonadSemantics IO ResourceState)
     (childIO : MonadSemantics IO State)
     (atomic : MonadSemantics (Std.AtomicT (Option StdinEffects.ChildState) IO) State)
     (memory : Memory.Boundary (Option StdinEffects.ChildState) ResourceState io)

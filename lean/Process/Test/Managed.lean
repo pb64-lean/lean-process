@@ -1409,9 +1409,9 @@ def testLocalRootSignalUsesExclusiveWaitCustody : IO Unit := do
   let (stdin, child) ← child.takeStdin
   discard <| fromSys "close local test stdin" (← closeWriteHandle stdin)
   let calls ← IO.mkRef 0
-  let invoke : {α : Type} → RootEffects.Operation α → IO α := fun operation => do
+  let invoke : {α : Type} → RootEffects.Operation α → IO α := fun operation =>
     match operation with
-    | .kill pid =>
+    | .kill pid => do
         calls.modify (· + 1)
         RootEffects.invoke (.kill pid)
     | .wait child => RootEffects.invoke (.wait child)

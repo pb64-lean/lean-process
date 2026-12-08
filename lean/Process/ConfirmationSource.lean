@@ -76,6 +76,7 @@ def invoke (tentative : TentativeRegistration) : Operation tentative α → Std.
 def body (tentative : TentativeRegistration) : Std.AtomicT State IO (Except Error Registration) :=
   runProgram (invoke tentative) (program tentative)
 
+set_option backward.do.legacy true in
 def sourceConfirm (tentative : TentativeRegistration) : IO (Except Error Registration) := do
   let result ← tentative.authority.custody.atomically (body tentative)
   match result with
