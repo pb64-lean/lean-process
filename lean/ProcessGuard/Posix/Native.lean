@@ -1,5 +1,6 @@
 module
 
+public import ProcessGuard.Posix.Constants
 public import ProcessGuard.Posix.Types
 
 public section
@@ -7,7 +8,7 @@ public section
 /-!
 # Raw POSIX bindings
 
-Every declaration here is deliberately one operation wide.  Callers in Lean
+Every extern here is deliberately one operation wide.  Callers in Lean
 own constants, validation, retries, sequencing, classification, and cleanup.
 The opaque handles are private implementation tokens and must be paired with
 their corresponding destroy/free operations.
@@ -80,8 +81,9 @@ opaque handleReadSomeRaw
     (handle : @& IO.FS.Handle) (maximumBytes : UInt32) :
     IO (SysResult ByteArray)
 
-@[extern "lean_process_guard_handle_close_write_raw"]
-opaque handleCloseWriteRaw (handle : @& IO.FS.Handle) : IO (SysResult Unit)
+@[extern "lean_process_guard_handle_dup_raw"]
+private opaque handleDupRaw
+    (handle : @& IO.FS.Handle) (replacement : Fd) : IO (SysResult Fd)
 
 @[extern "lean_process_guard_write_raw"]
 opaque writeRaw
@@ -235,6 +237,24 @@ def fcntlSetRaw
     (descriptor : Fd) (command argument : Int32) : IO (SysResult Int32) :=
   fcntlRaw descriptor command argument
 
+/--
+Replace a write endpoint with a close-on-exec placeholder, leaving
+the FILE valid for Lean's finalizer. Keep the handle borrowed through Darwin's
+`fcntl` fallback. Linux installs the flag atomically in `dup3`.
+-/
+@[noinline] def handleCloseWriteRaw (handle : @& IO.FS.Handle) : IO (SysResult Unit) := do
+  match ← openRaw "/dev/null" (Constants.oWronly ||| Constants.oCloexec) 0 with
+  | .error error => pure (.error error)
+  | .ok replacement =>
+      let result ← match ← handleDupRaw handle replacement with
+        | .error error => pure (.error error)
+        | .ok descriptor =>
+            if System.Platform.isOSX then
+              pure ((← fcntlSetRaw descriptor Constants.fSetFd Constants.fdCloexec).map fun _ => ())
+            else pure (.ok ())
+      let closed ← closeRaw replacement
+      pure (result *> closed)
+
 @[extern "lean_process_guard_setsockopt_timeval_raw"]
 opaque setsockoptTimevalRaw
     (descriptor : Fd) (level option : Int32)
@@ -247,6 +267,9 @@ opaque pollRaw
 
 @[extern "lean_process_guard_waitpid_raw"]
 opaque waitpidRaw (pid options : Int32) : IO (SysResult (Pid × WaitStatus))
+
+@[extern "lean_process_guard_wait_status_terminated_raw"]
+opaque waitStatusTerminatedRaw (status : WaitStatus) : Bool
 
 @[extern "lean_process_guard_cstring_vector_alloc"]
 opaque cstringVectorAlloc (count : USize) : IO (SysResult NativeHandle)

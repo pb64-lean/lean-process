@@ -66,12 +66,16 @@ namespace Error
 /--
 Errors for which this exact Handle still owns a safe continuation.  All other
 errors are stable uncertainty/terminal outcomes and must not be blindly
-retried by higher-level exactly-once wrappers.
+retried by higher-level exactly-once wrappers. A retryable cleanup error
+takes precedence while a permanent diagnostic is retained for settlement.
 -/
 def cleanupRetryable : Error → Bool
   | .registrar (.remainedAlive _) => true
   | .pumpDrainTimedOut _ => true
-  | .process "close exited child stdin" _ => true
+  | .process "await" "cleanup is pending" => true
+  | .process "close stdin" "managed process is already complete" => false
+  | .process "close stdin" _ | .process "close exited child stdin" _
+  | .process "close retained launch child stdin" _ => true
   | _ => false
 
 end Error
@@ -884,6 +888,7 @@ structure Observation where
   reaped : ∃ (config : IO.Process.StdioConfig) (child : IO.Process.Child config), child.pid = pid ∧
     ((∃ trace, Executes (waitProgram child) trace (.ok exitCode)) ∨
       (∃ trace, Executes (pollProgram child) trace (.ok (some exitCode))))
+  deriving DecidableEq
 
 def waitChecked (child : IO.Process.Child config) : IO (Except IO.Error Observation) := do
   let result ← (waitProgram child).interpret invoke
@@ -1007,7 +1012,7 @@ inductive ReleaseOperation : Type → Type where
   | take (child : IO.Process.Child PipedConfig) :
       ReleaseOperation (Except IO.Error {pair : IO.FS.Handle × IO.Process.Child ClosedStdinConfig //
         Transferred pair.2 pair.1})
-  | close (child : IO.Process.Child ClosedStdinConfig) (stdin : IO.FS.Handle)
+  | close (flush : Bool) (child : IO.Process.Child ClosedStdinConfig) (stdin : IO.FS.Handle)
       (transferred : Transferred child stdin) : ReleaseOperation (SysResult (Receipt child.pid))
 
 def publishRelease (child : IO.Process.Child ClosedStdinConfig) (receipt : Receipt child.pid) :
@@ -1018,7 +1023,7 @@ def publishRelease (child : IO.Process.Child ClosedStdinConfig) (receipt : Recei
 def finishRelease (child : IO.Process.Child ClosedStdinConfig) (stdin : IO.FS.Handle)
     (transferred : Transferred child stdin) (action : String) :
     Program ReleaseOperation (Except Error Release) :=
-  .call (.close child stdin transferred) fun result =>
+  .call (.close false child stdin transferred) fun result =>
     match result with
     | .ok receipt => publishRelease child receipt
     | .error error => .done (.error (.process action (strerror error)))
@@ -1042,7 +1047,7 @@ def releaseProgram (action : String) : Program ReleaseOperation (Except Error Re
 
 def finishInput (child : IO.Process.Child ClosedStdinConfig) (stdin : IO.FS.Handle)
     (transferred : Transferred child stdin) (action : String) : Program ReleaseOperation (Except Error Unit) :=
-  .call (.close child stdin transferred) fun result =>
+  .call (.close true child stdin transferred) fun result =>
     match result with
     | .error error => .done (.error (.process action (strerror error)))
     | .ok receipt => .call (.retain (some (.stdinClosed child receipt))) fun () => .done (.ok ())
@@ -1060,6 +1065,10 @@ def closeInputProgram (action : String) : Program ReleaseOperation (Except Error
         .call (.retain (some (.stdinClosePending taken.val.2 taken.val.1 taken.property))) fun () =>
           finishInput taken.val.2 taken.val.1 taken.property action
 
+/-- Only caller-requested half-close can block on buffered input. -/
+def closeEndpoint (closeHandle : IO.FS.Handle → IO (SysResult Unit)) (flush : Bool) :=
+  if flush then flushAndCloseWriteHandle closeHandle else closeHandle
+
 def invokeRelease (released : Std.Mutex (Option Release))
     (closeHandle : IO.FS.Handle → IO (SysResult Unit)) :
     {α : Type} → ReleaseOperation α → Std.AtomicT (Option ChildState) IO α
@@ -1068,7 +1077,8 @@ def invokeRelease (released : Std.Mutex (Option Release))
   | _, .publish release => released.atomically do set (some release)
   | _, .retain child => set child
   | _, .take child => takeChecked child
-  | _, .close child stdin transferred => closeChecked closeHandle child stdin transferred
+  | _, .close flush child stdin transferred =>
+      closeChecked (closeEndpoint closeHandle flush) child stdin transferred
 
 def releaseCached (released : Std.Mutex (Option Release))
     (closeHandle : IO.FS.Handle → IO (SysResult Unit)) (action : String) :
@@ -1080,17 +1090,19 @@ def closeInput (released : Std.Mutex (Option Release))
     Std.AtomicT (Option ChildState) IO (Except Error Unit) := do
   pure (← (closeInputProgram action).interpret (invokeRelease released closeHandle)).val
 
-end StdinEffects
-
-private def releaseChildHandlesChecked
-    (children : Std.Mutex (Option ActiveChild))
-    (released : Std.Mutex (Option ChildRelease))
+def releaseChecked
+    (children : Std.Mutex (Option ChildState))
+    (released : Std.Mutex (Option Release))
     (closeHandle : IO.FS.Handle → IO (SysResult Unit)) (action : String) :
-    IO (Except Error ChildRelease) :=
-  children.atomically do
-    try
-      StdinEffects.releaseCached released closeHandle action
+    IO (Except Error Release) := do
+  -- An explicit write or half-close may still be blocked on a descendant.
+  -- Never hold up another termination attempt waiting for that writer.
+  let result ← children.tryAtomically do
+    try StdinEffects.releaseCached released closeHandle action
     catch error => pure (.error (.process action (toString error)))
+  pure (result.getD (.error (.process action "stdin is busy")))
+
+end StdinEffects
 
 inductive ContainmentEffects.Target where
   | local (child : IO.Process.Child PipedConfig)
@@ -1912,7 +1924,7 @@ private def RetainedLaunchResources.rootReaped
 
 private def RetainedLaunchResources.releaseExitedChildHandles
     (resources : RetainedLaunchResources) : IO (Except Error ChildRelease) :=
-  releaseChildHandlesChecked resources.child resources.childRelease
+  StdinEffects.releaseChecked resources.child resources.childRelease
     resources.closeStdinHandle "close retained launch child stdin"
 
 private def RetainedLaunchResources.settleChild
@@ -2069,6 +2081,12 @@ private def settlePumps
       pure (.error (.process "settle retained launch pumps"
         "the launch failed before both proof-bearing pump tasks were published"))
 
+/-- An uncertain registration cannot discharge locally retryable ownership. -/
+private def preferRetry (result : Except Error α) (fallback : Error) : Error :=
+  match result with
+  | .error error => if error.cleanupRetryable then error else fallback
+  | .ok _ => fallback
+
 set_option backward.do.legacy true in
 private def settleResources (owner : LaunchCleanupOwner) : IO (Except Error LaunchCompletion) := do
   let child ← owner.resources.settleChild
@@ -2077,7 +2095,8 @@ private def settleResources (owner : LaunchCleanupOwner) : IO (Except Error Laun
   let runtime ← owner.resources.releaseRuntimeAfterChild child
   owner.resources.target.atomically do set ContainmentEffects.Target.inactive
   match registration, child, pumps, runtime with
-    | .error error, _, _, _ | _, .error error, _, _
+    | .error error, _, _, _ => pure (.error (preferRetry child (preferRetry pumps error)))
+    | _, .error error, _, _ => pure (.error (preferRetry pumps error))
     | _, _, .error error, _ => pure (.error error)
     | .ok custody, .ok ⟨root, childClosed⟩, .ok (stdout, stderr), runtime =>
       match closed : runtime.value with
@@ -2300,8 +2319,17 @@ def snapshot (handle : Handle) : IO State :=
 private def child? (handle : Handle) : IO (Option ActiveChild) :=
   handle.child.atomically get
 
+private def tryChild? (handle : Handle) : IO (Option (Option ActiveChild)) :=
+  handle.child.tryAtomically get
+
 private def waitRoot (handle : Handle) : IO (Except Error RootEffects.Observation) :=
   handle.rootExitObserved.atomically (RootEffects.waitCached (sampleChildExit handle.child))
+
+/-- Settlement only reads a published observation. It must never wait on a live child. -/
+private def cachedRoot (handle : Handle) : IO (Except Error RootEffects.Observation) := do
+  match ← handle.rootExitObserved.atomically get with
+  | some root => pure (.ok root)
+  | none => pure (.error (.process "settle child" "missing root exit observation"))
 
 private def pollRoot (handle : Handle) : IO (Except IO.Error (Option RootEffects.Observation)) :=
   RootEffects.tryPollCached handle.rootExitObserved (sampleChildPoll handle.child)
@@ -2309,6 +2337,10 @@ private def pollRoot (handle : Handle) : IO (Except IO.Error (Option RootEffects
 def WaitsRoot (semantics : Process.Effect.MonadSemantics IO world)
     (handle : Handle) (before : world) (observation : RootEffects.Observation) (after : world) : Prop :=
   semantics.execute handle.waitRoot before (.ok observation) after
+
+def ReadsCachedRoot (semantics : Process.Effect.MonadSemantics IO world)
+    (handle : Handle) (before : world) (observation : RootEffects.Observation) (after : world) : Prop :=
+  semantics.execute handle.cachedRoot before (.ok observation) after
 
 def PollsRoot (semantics : Process.Effect.MonadSemantics IO world)
     (handle : Handle) (before : world) (observation : RootEffects.Observation) (after : world) : Prop :=
@@ -2318,8 +2350,15 @@ def ReadsChild (semantics : Process.Effect.MonadSemantics IO world)
     (handle : Handle) (before : world) (child : StdinEffects.ChildState) (after : world) : Prop :=
   semantics.execute handle.child? before (some child) after
 
+def TryReadsChild (semantics : Process.Effect.MonadSemantics IO world)
+    (handle : Handle) (before : world) (child : StdinEffects.ChildState) (after : world) : Prop :=
+  semantics.execute handle.tryChild? before (some (some child)) after
+
 def OperationCell (handle : Handle) (property : Std.Mutex OperationState → Prop) : Prop :=
   property handle.operation
+
+def RootCell (handle : Handle) (property : Std.Mutex (Option RootEffects.Observation) → Prop) : Prop :=
+  property handle.rootExitObserved
 
 def SupervisorCell (handle : Handle) (property : Std.Mutex Model.Managed.State → Prop) : Prop :=
   property handle.supervisor
@@ -2345,8 +2384,9 @@ def writeStdin (handle : Handle) (bytes : ByteArray) (flush : Bool := true) :
         catch error => pure (.error (.process "write stdin" (toString error)))
 
 /--
-Half-close the managed command's stdin while retaining stdout/stderr and child
-custody.  Repeated closes are idempotent; later writes are rejected.
+Flush buffered input and half-close the managed command's stdin while retaining
+stdout/stderr and child custody. Repeated closes are idempotent. Later writes
+are rejected.
 -/
 def closeStdin (handle : Handle) : IO (Except Error Unit) := do
   handle.child.atomically do
@@ -2357,10 +2397,10 @@ def closeStdin (handle : Handle) : IO (Except Error Unit) := do
 Discharge post-wait child-handle ownership explicitly.  In particular, a
 caller need not have half-closed stdin before natural exit.  A failed native
 half-close retains the exact Handle in `stdinClosePending`, because failure may
-have preceded `dup2`; it is never replaced by a bare, retry-unsafe fd number.
+have preceded descriptor replacement. A bare fd number cannot safely be retried.
 -/
 private def releaseExitedChildHandles (handle : Handle) : IO (Except Error ChildRelease) :=
-  releaseChildHandlesChecked handle.child handle.childRelease
+  StdinEffects.releaseChecked handle.child handle.childRelease
     handle.closeStdinHandle "close exited child stdin"
 
 private def ensureRootExitObserved (handle : Handle) : IO (Except Error Unit) := do
@@ -2416,7 +2456,7 @@ private def finishCustodyAndPumps
                     handle.drainTimeoutMs).map fun pumps => (released, pumps))
 
 private inductive FinishOutcome where
-  /-- Pump tasks still own their descriptors; retain the exit code and retry. -/
+  /-- Registration, pumps or stdin still need cleanup on this Handle. -/
   | retry (error : Error) (retainedFailure : Option Error)
   /-- All safe cleanup is exhausted and this exact outcome is stable. -/
   | terminal (result : Except Error Completion)
@@ -2441,13 +2481,20 @@ private def ensurePumpsDrained (handle : Handle) : IO (Except Error Unit) := do
   else advanceState handle.supervisor .pumpsDrained
 
 /--
-Resume the proof-bearing post-exit sequence.  Runtime-directory release runs on
-every body outcome and is itself one-shot, so a pump/registrar failure cannot
-strand that descriptor.  Drain timeout and a retained stdin Handle are
-retryable: no ambiguous success is accepted, and the retained exit code allows
-a later call to resume without a second child-wait observation.  If an earlier
-custody/runtime failure is permanent, it is retained while stdin ownership is
-discharged and becomes the eventual stable terminal result.
+Failed custody still leaves two independent workers owning the log descriptors.
+A timeout keeps the original failure and the exact workers for another join.
+-/
+private def drainAfterFailure (handle : Handle) (error : Error) : IO FinishOutcome := do
+  markUncertain handle.supervisor
+  let drained ← awaitPumpTasks handle.stdoutPump handle.stderrPump handle.drainTimeoutMs
+  match drained with
+  | .error (.pumpDrainTimedOut timeout) => pure (.retry (.pumpDrainTimedOut timeout) (some error))
+  | _ => pure (.terminal (.error error))
+
+/--
+The directory owner caches its one-shot outcome independently. Report a retryable
+error until stdin and both workers have retired. A retained permanent failure
+prevents replaying an ambiguous registration exchange.
 -/
 private def finishAfterExit
     (handle : Handle) (exitCode : RootEffects.Observation)
@@ -2459,30 +2506,19 @@ private def finishAfterExit
   let bodyFailure := match body with
     | .error error => if error.cleanupRetryable then none else some error
     | .ok _ => none
-  let runtimeFailure := match runtimeReleased with
-    | .error error => some error
-    | .ok () => none
-  let permanentFailure :=
-    (retainedFailure.orElse fun _ => bodyFailure).orElse fun _ =>
-      runtimeFailure
   match childReleased with
   | .error childError =>
-      match permanentFailure with
+      match bodyFailure with
       | some error =>
           markUncertain handle.supervisor
-          pure (.retry error (some error))
-      | none =>
-          let reported := match body with
-            | .error error => error
-            | .ok _ => childError
-          pure (.retry reported none)
+          pure (.retry childError (some error))
+      | none => pure (.retry childError none)
   | .ok childReceipt =>
-    match permanentFailure with
-    | some error => handle.permanentFinishFailure error
+    match bodyFailure with
+    | some error => handle.drainAfterFailure error
     | none =>
       match body, releasedRuntime : runtimeReleased with
-      | .error error, .ok () => pure (.retry error none)
-      | .error error, .error _ => handle.permanentFinishFailure error
+      | .error error, _ => pure (.retry error none)
       | .ok _, .error error => handle.permanentFinishFailure error
       | .ok (released, stdoutBytes, stderrBytes), .ok () =>
           if pumpMatches : stdoutBytes.rootPid = exitCode.pid ∧ stderrBytes.rootPid = exitCode.pid ∧
@@ -2605,31 +2641,60 @@ drain both pumps.  `pumpDrainTimedOut` retains the observed exit and remains
 retryable on this same handle; a caller must not release external admission
 until a later call succeeds or a permanent error is contained.
 -/
-private def awaitBody (handle : Handle) : Std.AtomicT OperationState IO (Except Error Completion) := do
+private def awaitBody (handle : Handle) (observed : RootEffects.Observation) :
+    Std.AtomicT OperationState IO (Except Error Completion) := do
     match ← get with
     | .terminal result => pure (replayTerminal "await" result)
     | .exited exitCode retainedFailure =>
-        handle.finishAndPublish exitCode retainedFailure
+        if exitCode = observed then handle.finishAndPublish exitCode retainedFailure
+        else pure (.error (.process "await" "retained root exit changed"))
     | .live =>
-      match ← handle.child? with
-      | none => pure (.error (.process "await" "child handles were already released"))
-      | some _ =>
-          let exitResult ← handle.waitRoot
-          match exitResult with
-          | .error error =>
-              markUncertain handle.supervisor
-              pure (.error error)
-          | .ok exitCode =>
-              set (OperationState.exited exitCode none)
-              handle.finishAndPublish exitCode none
+      -- Only descendant cleanup may unblock an in-flight stdin write.
+      match ← handle.cachedRoot with
+      | .error error =>
+          markUncertain handle.supervisor
+          pure (.error error)
+      | .ok exitCode =>
+          if exitCode = observed then
+            set (OperationState.exited exitCode none)
+            handle.finishAndPublish exitCode none
+          else pure (.error (.process "await" "cached root exit changed"))
 
 def ExecutesAwaitBody
     (semantics : Process.Effect.MonadSemantics (Std.AtomicT OperationState IO) (world × OperationState))
-    (handle : Handle) (before : world × OperationState) (result : Except Error Completion)
-    (after : world × OperationState) : Prop := semantics.execute handle.awaitBody before result after
+    (handle : Handle) (observed : RootEffects.Observation) (before : world × OperationState)
+    (result : Except Error Completion) (after : world × OperationState) : Prop :=
+  semantics.execute (handle.awaitBody observed) before result after
 
-def awaitChecked (handle : Handle) : IO (Except Error Completion) :=
-  handle.operation.atomically handle.awaitBody
+/--
+A failed waiter may be overtaken before it can report the error. Only an
+empty, uncontended cache still warrants marking a live operation uncertain.
+Never wait on another observer while holding the settlement lock.
+-/
+private def noteWaitFailure (handle : Handle) (error : Error) : IO Error :=
+  handle.operation.atomically do
+    let pending := Error.process "await" "cleanup is pending"
+    match ← get with
+    | .terminal (.error terminal) => pure terminal
+    | .terminal (.ok _) => pure (.process "await" "managed process was already completed")
+    | .exited .. => pure pending
+    | .live =>
+      let reported ← handle.rootExitObserved.tryAtomically do
+        if (← get).isSome then pure pending
+        else
+          markUncertain handle.supervisor
+          pure error
+      pure (reported.getD pending)
+
+/--
+Wait under the shared root cache alone so termination can send TERM and KILL.
+Recheck operation state under the settlement lock in case another caller
+finished or retained cleanup while we waited.
+-/
+def awaitChecked (handle : Handle) : IO (Except Error Completion) := do
+  match ← handle.waitRoot with
+  | .error error => pure (.error (← handle.noteWaitFailure error))
+  | .ok root => handle.operation.atomically (handle.awaitBody root)
 
 /--
 Observe natural exit without blocking.  A positive observation consumes the
@@ -2644,18 +2709,15 @@ private def tryAwaitBody (handle : Handle) :
     | .exited exitCode retainedFailure =>
         pure ((← handle.finishAndPublish exitCode retainedFailure).map some)
     | .live =>
-      match ← handle.child? with
-      | none => pure (.error (.process "try await" "child handles were already released"))
-      | some _ =>
-          let exitResult ← handle.pollRoot
-          match exitResult with
-          | .error error =>
-              markUncertain handle.supervisor
-              pure (.error (.process "poll child" (toString error)))
-          | .ok none => pure (.ok none)
-          | .ok (some exitCode) =>
-              set (OperationState.exited exitCode none)
-              pure ((← handle.finishAndPublish exitCode none).map some)
+      -- pollRoot only needs the child mutex on a cache miss.
+      match ← handle.pollRoot with
+      | .error error =>
+          markUncertain handle.supervisor
+          pure (.error (.process "poll child" (toString error)))
+      | .ok none => pure (.ok none)
+      | .ok (some exitCode) =>
+          set (OperationState.exited exitCode none)
+          pure ((← handle.finishAndPublish exitCode none).map some)
 
 def ExecutesTryAwaitBody
     (semantics : Process.Effect.MonadSemantics (Std.AtomicT OperationState IO) (world × OperationState))
@@ -2665,27 +2727,50 @@ def ExecutesTryAwaitBody
 def tryAwaitChecked (handle : Handle) : IO (Except Error (Option Completion)) :=
   handle.operation.atomically handle.tryAwaitBody
 
-set_option backward.do.legacy true in
+/-- Once the root has been reaped, a failed RELEASE cannot strand local owners. -/
 private def retainTerminationFailure (handle : Handle)
     (observed : Option (Except IO.Error RootEffects.Observation)) (error : Error) :
-    Std.AtomicT OperationState IO Unit := do
-  let observationFailed := match observed with
-    | some (.error _) => true
-    | some (.ok _) | none => false
+    Std.AtomicT OperationState IO (Except Error Completion) := do
   match observed with
-  | some (.ok exitCode) => set (OperationState.exited exitCode none)
-  | some (.error _) | none => pure ()
-  if observationFailed || !error.cleanupRetryable then markUncertain handle.supervisor
+  | some (.ok root) =>
+      if error.cleanupRetryable then
+        set (OperationState.exited root none)
+        pure (.error error)
+      else
+        set (OperationState.exited root (some error))
+        handle.finishAndPublish root (some error)
+  | some (.error _) =>
+      markUncertain handle.supervisor
+      pure (.error error)
+  | none =>
+      if error.cleanupRetryable then pure (.error error)
+      else
+        markUncertain handle.supervisor
+        pure (.error error)
 
 private def selectTerminationRoot (handle : Handle)
     (observed : Option (Except IO.Error RootEffects.Observation)) : IO (Except Error RootEffects.Observation) := do
   match observed with
   | some (.ok exitCode) => pure (.ok exitCode)
   | some (.error error) => pure (.error (.process "poll terminated child" (toString error)))
-  | none =>
-    match ← handle.child? with
-    | none => pure (.error (.process "terminate" "child handles were already released"))
-    | some _ => handle.waitRoot
+  | none => handle.cachedRoot
+
+/--
+Skip TERM when a waiter or pump has already reaped the root. Settlement will
+read that receipt and clean up descendants. A busy cache may belong to a
+blocking waiter, so termination must remain free to signal in that case.
+-/
+private def terminateIfLive (handle : Handle)
+    (rootExit : IO.Ref (Option (Except IO.Error RootEffects.Observation))) :
+    IO (Except Guard.Registration.Error Unit) := do
+  if ← RootEffects.cachedPermission handle.rootExitObserved then return .ok ()
+  let observe := observeRootExit handle.child handle.rootExitObserved rootExit
+  let stopped ← handle.registration.terminateObservingRootReady observe
+    (do pure (RootEffects.permitsRelease (← rootExit.get)))
+  -- Another observer can publish while we wait for custody, even if the
+  -- initial SIGNAL fails before the registrar calls its first probe.
+  if let .error _ := stopped then observe
+  pure stopped
 
 private def terminateBody (handle : Handle) : Std.AtomicT OperationState IO (Except Error Completion) := do
     match ← get with
@@ -2694,15 +2779,10 @@ private def terminateBody (handle : Handle) : Std.AtomicT OperationState IO (Exc
         handle.finishAndPublish exitCode retainedFailure
     | .live =>
       let rootExit ← IO.mkRef (none : Option (Except IO.Error RootEffects.Observation))
-      let stopped := fromRegistrar (←
-        handle.registration.terminateObservingRootReady
-          (observeRootExit handle.child handle.rootExitObserved rootExit)
-          (do pure (RootEffects.permitsRelease (← rootExit.get))))
+      let stopped := fromRegistrar (← handle.terminateIfLive rootExit)
       let observed ← (rootExit.get : IO (Option (Except IO.Error RootEffects.Observation)))
       match stopped with
-      | .error error =>
-          handle.retainTerminationFailure observed error
-          pure (.error error)
+      | .error error => handle.retainTerminationFailure observed error
       | .ok () =>
           let exitResult ← handle.selectTerminationRoot observed
           match exitResult with

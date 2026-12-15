@@ -36,9 +36,18 @@ lean_generated_c_file(
     module_suffix = "/ProcessGuard/Posix/Native.c",
 )
 
+lean_generated_c_file(
+    name = "posix_constants_generated_c",
+    dep = "//lean/ProcessGuard/Posix:bindings",
+    module_suffix = "/ProcessGuard/Posix/Constants.c",
+)
+
 cc_library(
     name = "posix_extern_abi_compile",
-    srcs = [":posix_native_generated_c"],
+    srcs = [
+        ":posix_constants_generated_c",
+        ":posix_native_generated_c",
+    ],
     additional_compiler_inputs = ["process_guard_posix.h"],
     copts = [
         "-include",

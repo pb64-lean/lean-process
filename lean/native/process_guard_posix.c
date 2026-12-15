@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -27,7 +28,6 @@
 #ifdef __APPLE__
 #include <crt_externs.h>
 #else
-#include <sys/random.h>
 #include <sys/syscall.h>
 #endif
 
@@ -43,6 +43,30 @@ _Static_assert(O_NONBLOCK == 0x00000004, "Darwin O_NONBLOCK ABI changed");
 #elif defined(__linux__)
 _Static_assert(O_NONBLOCK == 0x00000800, "Linux O_NONBLOCK ABI changed");
 #endif
+
+LEAN_EXPORT uint32_t lean_process_guard_o_nofollow_raw(b_lean_obj_arg unit) {
+    (void)unit;
+    return O_NOFOLLOW;
+}
+
+LEAN_EXPORT uint32_t lean_process_guard_o_directory_raw(b_lean_obj_arg unit) {
+    (void)unit;
+    return O_DIRECTORY;
+}
+
+LEAN_EXPORT uint32_t lean_process_guard_o_noctty_raw(b_lean_obj_arg unit) {
+    (void)unit;
+    return O_NOCTTY;
+}
+
+LEAN_EXPORT uint32_t lean_process_guard_sock_cloexec_raw(b_lean_obj_arg unit) {
+    (void)unit;
+#ifdef SOCK_CLOEXEC
+    return SOCK_CLOEXEC;
+#else
+    return 0;
+#endif
+}
 
 static lean_obj_res raw_except_error(int error_number) {
     lean_object *result = lean_alloc_ctor(0, 1, 0);
@@ -347,42 +371,24 @@ LEAN_EXPORT lean_obj_res lean_process_guard_handle_read_some_raw(
     return raw_sys_ok(bytes);
 }
 
-/*
- * IO.FS.Handle has no public close operation.  Atomically replacing the
- * underlying write descriptor with /dev/null closes the pipe endpoint now,
- * while leaving the FILE object valid for Lean's eventual fclose finalizer.
- */
-LEAN_EXPORT lean_obj_res lean_process_guard_handle_close_write_raw(
-    b_lean_obj_arg handle
+/* Replace the descriptor owned by the borrowed FILE in one operation. */
+LEAN_EXPORT lean_obj_res lean_process_guard_handle_dup_raw(
+    b_lean_obj_arg handle,
+    uint32_t replacement
 ) {
     FILE *stream = (FILE *)lean_get_external_data(handle);
     int descriptor = fileno(stream);
     if (descriptor == -1) {
         return raw_sys_error(errno);
     }
-    int replacement = open("/dev/null", O_WRONLY | O_CLOEXEC);
-    if (replacement == -1) {
-        return raw_sys_error(errno);
-    }
-    if (dup2(replacement, descriptor) == -1) {
-        int error_number = errno;
-        (void)close(replacement);
-        return raw_sys_error(error_number);
-    }
-    /*
-     * dup2 clears close-on-exec on the destination.  Restore it so the
-     * placeholder cannot be inherited by a later child launched by this
-     * process.
-     */
-    if (fcntl(descriptor, F_SETFD, FD_CLOEXEC) == -1) {
-        int error_number = errno;
-        (void)close(replacement);
-        return raw_sys_error(error_number);
-    }
-    if (close(replacement) == -1) {
-        return raw_sys_error(errno);
-    }
-    return raw_sys_ok_unit();
+#ifdef __linux__
+    int result = dup3((int32_t)replacement, descriptor, O_CLOEXEC);
+#else
+    int result = dup2((int32_t)replacement, descriptor);
+#endif
+    return result == -1
+        ? raw_sys_error(errno)
+        : raw_sys_ok(lean_box_uint32((uint32_t)result));
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_write_raw(
@@ -705,6 +711,10 @@ LEAN_EXPORT lean_obj_res lean_process_guard_waitpid_raw(uint32_t pid, uint32_t o
         return raw_sys_error(errno);
     }
     return raw_sys_ok_uint32_pair((uint32_t)result, (uint32_t)status);
+}
+
+LEAN_EXPORT uint8_t lean_process_guard_wait_status_terminated_raw(uint32_t status) {
+    return WIFEXITED((int)status) || WIFSIGNALED((int)status);
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_cstring_vector_alloc(size_t count) {

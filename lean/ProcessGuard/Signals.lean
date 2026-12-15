@@ -11,9 +11,9 @@ public section
 
 Lean's libuv-backed signal waiters provide the async-signal-safe native
 mechanism.  Policy remains here: exactly HUP, INT, QUIT, and TERM are armed as
-one-shot waiters, all feed one first-writer-wins promise, and the waiter/task
-objects are retained for the process lifetime.  Lean's runtime already ignores
-SIGPIPE.
+repeating waiters. Only the first notification from each waiter competes to
+resolve the shared promise. Keeping the waiters active also catches repeated
+signals throughout termination and cleanup. Lean's runtime ignores SIGPIPE.
 -/
 
 namespace ProcessGuard.Posix.Signals
@@ -55,7 +55,7 @@ private def stopAll (waiters : Array Signal.Waiter) : IO Unit := do
 private def arm
     (caught : IO.Promise UInt32) (signal : Signal) (number : UInt32) :
     IO (Signal.Waiter × AsyncTask Unit) := do
-  let waiter ← Signal.Waiter.mk signal false
+  let waiter ← Signal.Waiter.mk signal true
   let received ← waiter.wait
   let task ← AsyncTask.mapIO (x := received) fun _ => caught.resolve number
   pure (waiter, task)

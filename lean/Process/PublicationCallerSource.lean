@@ -57,7 +57,8 @@ theorem RootSource.observations (names : ResourceNames) (io : MonadSemantics IO 
     (stdout : PumpEffects.Worker .stdout) (stderr : PumpEffects.Worker .stderr)
     (launched : handle.LaunchedFrom owner registration stdout stderr) :
     (∀ before after root, handle.WaitsRoot io before root after → Known child.pid (names.child child) after root) ∧
-    (∀ before after root, handle.PollsRoot io before root after → Known child.pid (names.child child) after root) := by
+    (∀ before after root, handle.PollsRoot io before root after → Known child.pid (names.child child) after root) ∧
+    (∀ before after root, handle.ReadsCachedRoot io before root after → Known child.pid (names.child child) after root) := by
   have children := (ChildPrefixSource.initialized_owner_controls names io source.childIO source.childAtomic
     source.childPartialIO source.childPartial source.childExceptions source.childCatching source.childLocking source.children
     owner child source.childSources source.spawnedAt source.publishedAt source.initialized).1
@@ -68,7 +69,9 @@ theorem RootSource.observations (names : ResourceNames) (io : MonadSemantics IO 
     fun before after root ran => launched_wait_refines_reaping names io source.native source.children source.memory owner handle registration
       stdout stderr child.pid (names.child child) (names.stdin child) launched children ⟨knowledge, source.frames⟩ before after root ran,
     fun before after root ran => launched_poll_refines_reaping names io source.native source.children source.memory owner handle registration
-      stdout stderr child.pid (names.child child) (names.stdin child) launched children ⟨knowledge, source.frames⟩ before after root ran⟩
+      stdout stderr child.pid (names.child child) (names.stdin child) launched children ⟨knowledge, source.frames⟩ before after root ran,
+    fun before after root ran => launched_cached_root_refines_reaping io source.memory owner handle registration
+      stdout stderr child.pid (names.child child) launched ⟨knowledge, source.frames⟩ before after root ran⟩
 
 structure OperationSource (io : MonadSemantics IO ResourceState) (partialIO : PrefixSemantics IO io) (handle : Handle) where
   memory : Memory.Boundary OperationState ResourceState io
@@ -119,10 +122,10 @@ theorem caller_permission_refines_reaping
     dsimp only [Observer.Callbacks] at callbacks
     rw [callbacks] at permitted
     exact Observer.permission_refines_reaping io partialIO operations.references handle child.pid (names.child child)
-      reference (operations.referenceSources reference) observed.2 allocationBefore allocatedAt before releasedAt allocated permitted
+      reference (operations.referenceSources reference) observed.2.1 allocationBefore allocatedAt before releasedAt allocated permitted
   | finishing action context =>
     exact cleanup_context_refines_reaping io operations.memory partialIO operations.prefixMemory operations.exceptions operations.catching
-      operations.native handle child.pid (names.child child) operations.references operations.referenceSources observed.1 observed.2
+      operations.native handle child.pid (names.child child) operations.references operations.referenceSources observed.2.2 observed.2.1
       operations.source operations.initialized operations.entry releasedAt context
 
 structure ReleaseSite (io : MonadSemantics IO ResourceState) (partialIO : PrefixSemantics IO io)

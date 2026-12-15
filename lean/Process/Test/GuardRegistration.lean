@@ -193,6 +193,24 @@ def testLiveReleaseEscalatesToKill : IO Unit := do
   await server
   closeIgnoringErrors pair.guard
 
+def testPollDeadline : IO Unit := do
+  let token := (RegistrationToken.ofNat? 1).get (by decide)
+  let now ← IO.mkRef 0
+  let sleeps ← IO.mkRef #[]
+  let invoke : {α : Type} → ReleaseEffects.Operation α → IO α
+    | _, .beforeProbe => pure ()
+    | _, .mayRelease => pure false
+    | _, .clock => now.get
+    | _, .sleep ms => do
+        sleeps.modify (·.push ms)
+        now.modify (· + ms.toNat * 1_000_000)
+    | _, .signal .. | _, .release .. => fail "unexpected guard exchange"
+  let result ← (ReleaseEffects.step token 600_000 1_000_000 ()).interpret invoke
+  expectEq (← sleeps.get) #[1] "poll exceeded the remaining millisecond"
+  match result.val with
+  | .inl (.ok false) => pure ()
+  | _ => fail "expired deadline scheduled another probe"
+
 def testConfirmationAmbiguityRetainsTentativeCustody : IO Unit := do
   let pair ← newPair
   let events ← IO.mkRef #[]
@@ -349,6 +367,7 @@ def main : IO Unit := do
   Process.Test.GuardRegistration.testStagedConfirmAndAtomicRelease
   Process.Test.GuardRegistration.testAbortNeverSignals
   Process.Test.GuardRegistration.testLiveReleaseEscalatesToKill
+  Process.Test.GuardRegistration.testPollDeadline
   Process.Test.GuardRegistration.testConfirmationAmbiguityRetainsTentativeCustody
   Process.Test.GuardRegistration.testReleaseDoesNotReenterObserverAfterGuardRemoval
   Process.Test.GuardRegistration.testThrowingObserverTerminalizesAndRetainsCustody

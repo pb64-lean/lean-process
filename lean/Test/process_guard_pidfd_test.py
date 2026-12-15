@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import resource
 import runpy
+import signal
 import unittest
 
 _shared = runpy.run_path(
@@ -11,18 +12,16 @@ _shared = runpy.run_path(
 )
 EOF_EXIT = _shared["EOF_EXIT"]
 HELPER_EXIT = _shared["HELPER_EXIT"]
-_is_alive = _shared["_is_alive"]
-_read_pid = _shared["_read_pid"]
+_send_signal = _shared["_send_signal"]
 _wait_for = _shared["_wait_for"]
-_wait_gone = _shared["_wait_gone"]
+_wait_signals = _shared["_wait_signals"]
 
 
 REQUIRED_OPEN_FILE_LIMIT = 4096 + 64
 
 
 class FocusedProcessGuardPidfdTest(unittest.TestCase):
-    # Reuse the pinned suite's launcher without inheriting/re-running its 31
-    # cases in this focused production-v2 target.
+    # Reuse the launcher without discovering the integration cases twice.
     launch = _shared["ProcessGuardTest"].launch
     assert_exit = _shared["ProcessGuardTest"].assert_exit
 
@@ -106,13 +105,13 @@ class FocusedProcessGuardPidfdTest(unittest.TestCase):
             fcntl.flock(lifetime.fileno(), fcntl.LOCK_UN)
 
     def test_tentative_registration_is_not_signaled_on_control_loss(self) -> None:
-        process = self.launch("tentative-control-loss")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("tentative-control-loss", track=True)
         _wait_for(self.directory / "tentative")
 
         self.assert_exit(process, EOF_EXIT)
-        self.assertTrue(_is_alive(victim_pid))
+        _send_signal(self.targets.get("victim"), signal.SIGUSR1)
+        _wait_signals(self.directory, bytes([signal.SIGUSR1]))
+        self.assertTrue(self.targets.is_alive("victim"))
 
     def test_pidfd_group_survives_reaped_leader_to_kill_descendant(self) -> None:
         # The guard must reset an inherited SIGCHLD=SIG_IGN/SA_NOCLDWAIT-like
@@ -121,17 +120,16 @@ class FocusedProcessGuardPidfdTest(unittest.TestCase):
         # so any exact pidfd-bind failure must still poison the generation.
         process = self.launch(
             "registered-leader-exit-descendant",
+            track=True,
             ignore_sigchld=True,
         )
-        descendant_pid = _read_pid(self.directory / "descendant.pid")
-        self.descendant_pids.append(descendant_pid)
         _wait_for(self.directory / "leader-reaped")
 
         self.assert_exit(process, HELPER_EXIT)
-        _wait_gone(descendant_pid)
+        self.targets.wait_gone("descendant")
 
     def test_nonleader_pid_cannot_be_bound_as_a_process_group(self) -> None:
-        process = self.launch("register-nonleader")
+        process = self.launch("register-nonleader", track=True)
 
         self.assert_exit(process, 0)
         self.assertEqual(

@@ -1,10 +1,12 @@
 """Process-guard launch, protocol, containment, and resource-lifetime tests."""
 
+import ctypes
 import errno
 import fcntl
 import os
 from pathlib import Path
 import resource
+import select
 import signal
 import socket
 import struct
@@ -35,48 +37,86 @@ def _request(control: socket.socket, message: str) -> str:
     return response.decode("ascii").strip()
 
 
-def _spawn_victim(
-    pid_file: Path,
-    *,
-    ignore_term: bool = True,
-    start_new_session: bool = True,
-) -> subprocess.Popen:
-    source = """
-import os
-from pathlib import Path
-import signal
-import sys
-import time
+# The Bazel Python distribution omits the optional pidfd bindings.
+_libc = ctypes.CDLL(None, use_errno=True)
 
-if sys.argv[2] == "ignore":
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-Path(sys.argv[1]).write_text(str(os.getpid()))
-while True:
-    time.sleep(1)
-"""
+
+def _checked(result: int) -> int:
+    if result < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return result
+
+
+def _send_signal(descriptor: int, number: int) -> None:
+    _checked(_libc.pidfd_send_signal(descriptor, number, None, 0))
+
+
+def _publish_target(channel: socket.socket, name: str) -> None:
+    # Bind our own identity before publishing readiness. The runner never has
+    # to open a pidfd by a potentially stale number read from a file.
+    descriptor = _checked(_libc.pidfd_open(os.getpid(), 0))
+    try:
+        socket.send_fds(channel, [name.encode()], [descriptor])
+    finally:
+        os.close(descriptor)
+
+
+def _victim(directory: Path, channel: socket.socket, name: str, move: bool) -> None:
+    # Retain evidence even when TERM is deliberately nonfatal. USR1 lets
+    # negative tests synchronize with a live recipient after the guard exits.
+    watched = {signal.SIGTERM, signal.SIGUSR1}
+    signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+    signals = os.open(directory / f"{name}.signals", os.O_WRONLY | os.O_CREAT, 0o600)
+    _publish_target(channel, name)
+    (directory / f"{name}.pid").write_text(str(os.getpid()))
+    if move:
+        _wait_for(directory / "move")
+        os.setpgid(0, os.getsid(0))
+        (directory / "moved").touch()
+    while True:
+        number = signal.sigwait(watched)
+        # If USR1 wins selection over an already pending TERM, record both
+        # before acknowledging USR1 so it cannot hide a prior delivery.
+        observed = [number]
+        if number == signal.SIGUSR1 and signal.SIGTERM in signal.sigpending():
+            observed.append(signal.sigwait({signal.SIGTERM}))
+        os.write(signals, bytes(observed))
+
+
+def _spawn_victim(
+    directory: Path,
+    channel: socket.socket,
+    name: str = "victim",
+    *,
+    same_group: bool = False,
+    move: bool = False,
+) -> subprocess.Popen:
     process = subprocess.Popen(
         [
             sys.executable,
-            "-c",
-            source,
-            str(pid_file),
-            "ignore" if ignore_term else "default",
+            str(Path(__file__).resolve()),
+            "--victim",
+            str(directory),
+            str(channel.fileno()),
+            name,
+            "move" if move else "stay",
         ],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=start_new_session,
+        pass_fds=(channel.fileno(),),
+        start_new_session=not same_group and not move,
+        process_group=0 if move else None,
     )
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if pid_file.exists():
-            return process
-        if process.poll() is not None:
-            raise RuntimeError(f"victim exited before publishing its pid: {process.returncode}")
-        time.sleep(0.01)
-    process.kill()
-    raise RuntimeError("victim did not publish its pid")
+    try:
+        if _read_pid(directory / f"{name}.pid") != process.pid:
+            raise AssertionError("victim identity mismatch")
+    except BaseException:
+        process.kill()
+        process.wait(timeout=2)
+        raise
+    return process
 
 
 def _prepare_registration(control: socket.socket, process_group: int) -> str:
@@ -113,10 +153,13 @@ def _register(control: socket.socket, process_group: int) -> str:
 
 def _configure_guard_process(
     nofile_limit: tuple[int, int] | None,
+    fsize_limit: int | None,
     ignore_sigchld: bool,
 ) -> None:
     if nofile_limit is not None:
         resource.setrlimit(resource.RLIMIT_NOFILE, nofile_limit)
+    if fsize_limit is not None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (fsize_limit, fsize_limit))
     if ignore_sigchld:
         signal.signal(signal.SIGCHLD, signal.SIG_IGN)
 
@@ -127,9 +170,12 @@ def _helper(arguments: list[str], control: socket.socket) -> int:
     if os.environ.get(PROTOCOL_ENV) != "2":
         return 91
     control.settimeout(5)
+    if len(arguments) > 2:
+        channel = socket.socket(fileno=int(arguments[2]))
+        _publish_target(channel, "daemon")
 
     if mode == "exit-with-registered-group":
-        victim = _spawn_victim(directory / "victim.pid")
+        victim = _spawn_victim(directory, channel)
         try:
             token = _register(control, victim.pid)
         except RuntimeError:
@@ -138,21 +184,18 @@ def _helper(arguments: list[str], control: socket.socket) -> int:
         os._exit(HELPER_EXIT)
 
     if mode == "exit-with-same-group-child":
-        (directory / "daemon.pid").write_text(str(os.getpid()))
-        _spawn_victim(
-            directory / "same-group-child.pid",
-            start_new_session=False,
-        )
+        child = _spawn_victim(directory, channel, "descendant", same_group=True)
+        if os.getpgid(child.pid) != os.getpid():
+            return 119
         os._exit(HELPER_EXIT)
 
     if mode == "close-control":
-        (directory / "daemon.pid").write_text(str(os.getpid()))
         control.close()
         while True:
             time.sleep(1)
 
     if mode == "close-control-with-credentials":
-        victim = _spawn_victim(directory / "victim.pid")
+        victim = _spawn_victim(directory, channel)
         try:
             _register(control, victim.pid)
         except RuntimeError:
@@ -176,7 +219,6 @@ def _helper(arguments: list[str], control: socket.socket) -> int:
             time.sleep(1)
 
     if mode == "close-control-with-active-lease":
-        (directory / "daemon.pid").write_text(str(os.getpid()))
         (directory / "operation-leases" / "active").touch(mode=0o600)
         (directory / "retire.request").touch(mode=0o600)
         (directory / "retire-pending").write_text("yes")
@@ -185,7 +227,7 @@ def _helper(arguments: list[str], control: socket.socket) -> int:
             time.sleep(1)
 
     if mode == "exit-with-active-lease":
-        victim = _spawn_victim(directory / "victim.pid")
+        victim = _spawn_victim(directory, channel)
         try:
             _register(control, victim.pid)
         except RuntimeError:
@@ -196,8 +238,7 @@ def _helper(arguments: list[str], control: socket.socket) -> int:
         os._exit(HELPER_EXIT)
 
     if mode == "register-and-wait":
-        (directory / "daemon.pid").write_text(str(os.getpid()))
-        victim = _spawn_victim(directory / "victim.pid")
+        victim = _spawn_victim(directory, channel)
         try:
             token = _register(control, victim.pid)
         except RuntimeError:
@@ -207,8 +248,7 @@ def _helper(arguments: list[str], control: socket.socket) -> int:
             time.sleep(1)
 
     if mode == "ping-once-and-wait":
-        (directory / "daemon.pid").write_text(str(os.getpid()))
-        victim = _spawn_victim(directory / "victim.pid")
+        victim = _spawn_victim(directory, channel)
         try:
             _register(control, victim.pid)
         except RuntimeError:
@@ -257,7 +297,7 @@ def _helper(arguments: list[str], control: socket.socket) -> int:
         return 0
 
     if mode == "tentative-control-loss":
-        victim = _spawn_victim(directory / "victim.pid")
+        victim = _spawn_victim(directory, channel)
         try:
             token = _prepare_registration(control, victim.pid)
         except RuntimeError:
@@ -268,49 +308,55 @@ def _helper(arguments: list[str], control: socket.socket) -> int:
             time.sleep(1)
 
     if mode == "registered-leader-exit-descendant":
-        source = """
-import os
-from pathlib import Path
-import signal
-import sys
-import time
-
-directory = Path(sys.argv[1])
-child = os.fork()
-if child == 0:
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    (directory / "descendant.pid").write_text(str(os.getpid()))
-    while True:
-        time.sleep(1)
-(directory / "leader.pid").write_text(str(os.getpid()))
-while not (directory / "exit-leader").exists():
-    time.sleep(0.01)
-"""
-        leader = subprocess.Popen(
-            [sys.executable, "-c", source, str(directory)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            start_new_session=True,
-        )
-        leader_pid = _read_pid(directory / "leader.pid")
-        _read_pid(directory / "descendant.pid")
-        try:
-            _register(control, leader_pid)
-        except RuntimeError:
-            leader.kill()
-            leader.wait()
-            return 117
-        (directory / "exit-leader").write_text("yes\n")
-        if leader.wait(timeout=5) != 0:
+        leader = os.fork()
+        if leader == 0:
+            control.close()
+            os.setsid()
+            _publish_target(channel, "leader")
+            _spawn_victim(directory, channel, "descendant", same_group=True)
+            (directory / "leader-ready").touch()
+            _wait_for(directory / "exit-leader")
+            os._exit(0)
+        _wait_for(directory / "leader-ready")
+        _register(control, leader)
+        (directory / "exit-leader").touch()
+        if os.waitpid(leader, 0)[1] != 0:
             return 118
         (directory / "leader-reaped").write_text("yes\n")
+        return HELPER_EXIT
+
+    if mode == "traced-stop":
+        # A ptrace stop is reported to our parent even with just WNOHANG.
+        _checked(_libc.ptrace(0, 0, None, None))  # PTRACE_TRACEME
+        if _request(control, "PING") != "OK":
+            return 121
+        os.kill(os.getpid(), signal.SIGSTOP)
+        return 122
+
+    if mode == "daemon-leaves-group":
+        # Ensure the guard has bound its daemon pidfd before moving out of
+        # the daemon's original group and into the session leader's group.
+        if _request(control, "PING") != "OK":
+            return 120
+        os.setpgid(0, os.getsid(0))
+        control.close()
+        (directory / "moved").touch()
+        _wait_for(directory / "exit-daemon")
+        return HELPER_EXIT
+
+    if mode == "registered-leader-leaves-group":
+        victim = _spawn_victim(directory, channel, move=True)
+        token = _register(control, victim.pid)
+        (directory / "move").touch()
+        _wait_for(directory / "moved")
+        response = _request(control, f"RELEASE {token}")
+        (directory / "response").write_text(response)
         return HELPER_EXIT
 
     if mode == "register-nonleader":
         child = os.fork()
         if child == 0:
+            _publish_target(channel, "nonleader")
             while True:
                 time.sleep(1)
         try:
@@ -322,7 +368,7 @@ while not (directory / "exit-leader").exists():
         return 0
 
     if mode == "unregister":
-        victim = _spawn_victim(directory / "victim.pid")
+        victim = _spawn_victim(directory, channel)
         try:
             token = _prepare_registration(control, victim.pid)
         except RuntimeError:
@@ -420,14 +466,14 @@ while not (directory / "exit-leader").exists():
         return 0 if not marker.exists() else 103
 
     if mode == "signal-escalation":
-        victim = _spawn_victim(directory / "victim.pid")
+        victim = _spawn_victim(directory, channel)
         try:
             token = _register(control, victim.pid)
         except RuntimeError:
             return 104
         if _request(control, f"SIGNAL {token} TERM") != "OK":
             return 105
-        time.sleep(0.1)
+        _wait_signals(directory, bytes([signal.SIGTERM]))
         if victim.poll() is not None or _request(control, f"RELEASE {token}") != "OK 1":
             return 106
         if _request(control, f"SIGNAL {token} KILL") != "OK":
@@ -510,37 +556,83 @@ def _wait_for(path: Path, timeout: float = 5) -> None:
     raise AssertionError(f"{path} was not written")
 
 
-def _is_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+class _Targets:
+    """Pidfds published by the test helpers themselves, including on failures."""
+
+    def __init__(self) -> None:
+        self.reader, self.writer = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        self.pending: dict[str, int] = {}
+
+    def _receive(self) -> int | None:
+        # Python 3.12's recv_fds ignores the supplied flags.
+        name, ancillary, _, _ = self.reader.recvmsg(
+            64, socket.CMSG_SPACE(struct.calcsize("i")), socket.MSG_CMSG_CLOEXEC,
+        )
+        if not name:
+            return None
+        [(level, kind, data)] = ancillary
+        if (level, kind) != (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            raise AssertionError("missing target pidfd")
+        descriptor, = struct.unpack("i", data)
+        self.pending[name.decode()] = descriptor
+        return descriptor
+
+    def get(self, name: str) -> int:
+        self.reader.settimeout(5)
+        while name not in self.pending:
+            if self._receive() is None:
+                raise AssertionError(f"{name} did not publish its pidfd")
+        return self.pending[name]
+
+    def is_alive(self, name: str) -> bool:
+        return not select.select([self.get(name)], [], [], 0)[0]
+
+    def wait_gone(self, name: str) -> None:
+        # POLLIN marks exit, POLLHUP marks reaping. Requiring the latter
+        # also catches unreaped zombies, matching a successful waitpid.
+        descriptor = self.get(name)
+        poll = select.poll()
+        poll.register(descriptor, 0)
+        if poll.poll(5000) != [(descriptor, select.POLLHUP)]:
+            raise AssertionError(f"{name} remained alive or unreaped")
+        os.close(self.pending.pop(name))
+
+    @staticmethod
+    def _kill(descriptor: int) -> None:
+        try:
+            if not select.select([descriptor], [], [], 0)[0]:
+                _send_signal(descriptor, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def close(self) -> None:
+        # A helper may already have forked a child that has yet to publish.
+        # Only EOF after the last inherited writer closes ends the drain.
+        self.writer.close()
+        with self.reader:
+            self.reader.settimeout(5)
+            try:
+                for descriptor in self.pending.values():
+                    self._kill(descriptor)
+                while (descriptor := self._receive()) is not None:
+                    self._kill(descriptor)
+                for name in list(self.pending):
+                    self.wait_gone(name)
+            finally:
+                for descriptor in self.pending.values():
+                    os.close(descriptor)
 
 
-def _wait_gone(pid: int, timeout: float = 5) -> None:
-    deadline = time.monotonic() + timeout
+def _wait_signals(directory: Path, expected: bytes) -> None:
+    deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        if not _is_alive(pid):
+        observed = (directory / "victim.signals").read_bytes()
+        if observed:
+            if observed != expected:
+                raise AssertionError(f"expected signals {list(expected)}, got {list(observed)}")
             return
-        time.sleep(0.02)
-    raise AssertionError(f"process {pid} remained alive")
-
-
-def _kill_group(pid: int) -> None:
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-
-
-def _kill_process(pid: int) -> None:
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        time.sleep(0.01)
+    raise AssertionError(f"victim did not receive signals {list(expected)}")
 
 
 class ProcessGuardTest(unittest.TestCase):
@@ -549,8 +641,7 @@ class ProcessGuardTest(unittest.TestCase):
         self.directory = Path(self.temporary.name)
         self.guard = _runfiles_guard()
         self.processes: list[subprocess.Popen] = []
-        self.victim_pids: list[int] = []
-        self.descendant_pids: list[int] = []
+        self.targets = _Targets()
 
     def tearDown(self) -> None:
         for process in self.processes:
@@ -560,10 +651,7 @@ class ProcessGuardTest(unittest.TestCase):
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     pass
-        for pid in self.victim_pids:
-            _kill_group(pid)
-        for pid in self.descendant_pids:
-            _kill_process(pid)
+        self.targets.close()
         self.temporary.cleanup()
 
     def launch(
@@ -578,8 +666,13 @@ class ProcessGuardTest(unittest.TestCase):
         credential_mode: int = 0o700,
         linked_bootstrap: bool = False,
         nofile_limit: tuple[int, int] | None = None,
+        fsize_limit: int | None = None,
         ignore_sigchld: bool = False,
         pass_fds: tuple[int, ...] = (),
+        track: bool = False,
+        term_timeout_ms: int = 75,
+        kill_timeout_ms: int = 1500,
+        stderr: int = subprocess.PIPE,
     ) -> subprocess.Popen:
         lifetime_lock = self.directory / "lifetime.lock"
         retire_request = self.directory / "retire.request"
@@ -606,6 +699,10 @@ class ProcessGuardTest(unittest.TestCase):
                 mode,
                 str(self.directory),
             ]
+            if track:
+                channel = self.targets.writer.fileno()
+                daemon_command.append(str(channel))
+                pass_fds = (*pass_fds, channel)
             process = subprocess.Popen(
                 [
                     str(self.guard),
@@ -620,9 +717,9 @@ class ProcessGuardTest(unittest.TestCase):
                     "--heartbeat-timeout-ms",
                     str(heartbeat_timeout_ms),
                     "--term-timeout-ms",
-                    "75",
+                    str(term_timeout_ms),
                     "--kill-timeout-ms",
-                    "1500",
+                    str(kill_timeout_ms),
                     "--lifetime-lock",
                     str(lifetime_lock),
                     "--retire-request",
@@ -637,14 +734,15 @@ class ProcessGuardTest(unittest.TestCase):
                 env=environment,
                 stdin=bootstrap_source,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=stderr,
                 text=True,
                 pass_fds=pass_fds,
                 preexec_fn=(
                     None
-                    if nofile_limit is None and not ignore_sigchld
+                    if nofile_limit is None and fsize_limit is None and not ignore_sigchld
                     else lambda: _configure_guard_process(
                         nofile_limit,
+                        fsize_limit,
                         ignore_sigchld,
                     )
                 ),
@@ -662,35 +760,55 @@ class ProcessGuardTest(unittest.TestCase):
         return stdout, stderr
 
     def test_daemon_exit_kills_registered_group_with_term_kill_escalation(self) -> None:
-        process = self.launch("exit-with-registered-group")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("exit-with-registered-group", track=True)
         _wait_for(self.directory / "registered")
 
         self.assert_exit(process, HELPER_EXIT)
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("victim")
 
     def test_reaped_daemon_leader_does_not_leave_same_group_child_alive(self) -> None:
-        process = self.launch("exit-with-same-group-child")
-        daemon_pid = _read_pid(self.directory / "daemon.pid")
-        descendant_pid = _read_pid(self.directory / "same-group-child.pid")
-        self.descendant_pids.append(descendant_pid)
-        self.assertEqual(daemon_pid, os.getpgid(descendant_pid))
+        process = self.launch("exit-with-same-group-child", track=True)
 
         self.assert_exit(process, HELPER_EXIT)
-        _wait_gone(descendant_pid)
+        self.targets.wait_gone("descendant")
 
     def test_control_socket_eof_terminates_a_still_running_daemon(self) -> None:
-        process = self.launch("close-control")
-        daemon_pid = _read_pid(self.directory / "daemon.pid")
+        process = self.launch("close-control", track=True)
 
         self.assert_exit(process, EOF_EXIT)
-        _wait_gone(daemon_pid)
+        self.targets.wait_gone("daemon")
+
+    def assert_retains_custody(self, process: subprocess.Popen, target: str) -> None:
+        # Observe the KILL deadline to distinguish retention from a grace period.
+        self.assertTrue(select.select([process.stderr], [], [], 4)[0])
+        self.assertIn("retaining exact custody", process.stderr.readline())
+        self.assertIsNone(process.poll())
+        self.assertTrue(self.targets.is_alive(target))
+        with (self.directory / "lifetime.lock").open("r+") as lifetime:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(lifetime.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_empty_daemon_group_requires_daemon_reaping(self) -> None:
+        process = self.launch("daemon-leaves-group", track=True, kill_timeout_ms=100)
+        _wait_for(self.directory / "moved")
+
+        self.assert_retains_custody(process, "daemon")
+        (self.directory / "exit-daemon").touch()
+        self.assert_exit(process, EOF_EXIT)
+        self.targets.wait_gone("daemon")
+
+    def test_empty_registered_group_requires_leader_exit(self) -> None:
+        process = self.launch("registered-leader-leaves-group", track=True, kill_timeout_ms=100)
+        self.targets.wait_gone("daemon")
+        self.assertEqual("OK 1", (self.directory / "response").read_text())
+
+        self.assert_retains_custody(process, "victim")
+        _send_signal(self.targets.get("victim"), signal.SIGKILL)
+        self.assert_exit(process, HELPER_EXIT)
+        self.targets.wait_gone("victim")
 
     def test_control_eof_clears_credentials_before_releasing_lifetime(self) -> None:
-        process = self.launch("close-control-with-credentials")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("close-control-with-credentials", track=True)
         _wait_for(self.directory / "credentials-ready")
         secret = self.directory / "credentials" / "secret.json"
         bootstrap = self.directory / "credentials" / "bootstrap"
@@ -721,13 +839,14 @@ class ProcessGuardTest(unittest.TestCase):
             fcntl.flock(lifetime.fileno(), fcntl.LOCK_UN)
 
         self.assert_exit(process, EOF_EXIT)
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("victim")
 
     def test_credential_cleanup_error_is_logged_and_does_not_hang(self) -> None:
-        process = self.launch("close-control-with-invalid-credential-entry")
+        process = self.launch("close-control-with-invalid-credential-entry", track=True)
         _wait_for(self.directory / "credentials-ready")
 
         _, stderr = self.assert_exit(process, EOF_EXIT)
+        self.targets.wait_gone("daemon")
 
         self.assertIn("could not remove runtime credential", stderr)
         self.assertTrue(
@@ -770,47 +889,98 @@ class ProcessGuardTest(unittest.TestCase):
         self.assertFalse((self.directory / "starts").exists())
 
     def test_control_eof_ignores_a_stale_operation_lease(self) -> None:
-        process = self.launch("close-control-with-active-lease")
-        daemon_pid = _read_pid(self.directory / "daemon.pid")
+        process = self.launch("close-control-with-active-lease", track=True)
         _wait_for(self.directory / "retire-pending")
 
         self.assert_exit(process, EOF_EXIT)
-        _wait_gone(daemon_pid)
+        self.targets.wait_gone("daemon")
 
     def test_daemon_death_ignores_a_stale_operation_lease(self) -> None:
-        process = self.launch("exit-with-active-lease")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("exit-with-active-lease", track=True)
         _wait_for(self.directory / "retire-pending")
 
         self.assert_exit(process, HELPER_EXIT)
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("victim")
 
     def test_signal_to_guard_cleans_daemon_and_registered_groups(self) -> None:
-        process = self.launch("register-and-wait")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("register-and-wait", track=True)
         _wait_for(self.directory / "registered")
 
         with (self.directory / "lifetime.lock").open("r+") as lifetime:
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(lifetime.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        os.kill(process.pid, signal.SIGTERM)
+        process.terminate()
         self.assert_exit(process, 128 + signal.SIGTERM)
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("victim")
         with (self.directory / "lifetime.lock").open("r+") as lifetime:
             fcntl.flock(lifetime.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(lifetime.fileno(), fcntl.LOCK_UN)
 
+    def test_repeated_term_during_grace_does_not_interrupt_escalation(self) -> None:
+        process = self.launch("register-and-wait", track=True, term_timeout_ms=1000)
+        _wait_for(self.directory / "registered")
+
+        process.terminate()
+        _wait_signals(self.directory, bytes([signal.SIGTERM]))
+        self.assertTrue(self.targets.is_alive("victim"))
+        process.terminate()
+        process.send_signal(signal.SIGHUP)
+        self.assert_exit(process, 128 + signal.SIGTERM)
+        self.targets.wait_gone("daemon")
+        self.targets.wait_gone("victim")
+
+    def test_traced_daemon_stop_is_not_cached_as_exit(self) -> None:
+        process = self.launch("traced-stop", track=True, heartbeat_timeout_ms=500)
+        _, stderr = self.assert_exit(process, EOF_EXIT)
+        self.assertIn("daemon heartbeat timed out", stderr)
+        self.targets.wait_gone("daemon")
+
+    def test_full_regular_stderr_cannot_abort_heartbeat_termination(self) -> None:
+        # Appending even one byte would send SIGXFSZ to the supervisor.
+        limit = 4096
+        with tempfile.TemporaryFile() as log:
+            log.truncate(limit)
+            log.seek(limit)
+            process = self.launch(
+                "ping-once-and-wait",
+                track=True,
+                heartbeat_timeout_ms=250,
+                stderr=log.fileno(),
+                fsize_limit=limit,
+            )
+            _wait_for(self.directory / "heartbeat-started")
+            self.assert_exit(process, EOF_EXIT)
+            self.targets.wait_gone("daemon")
+            self.targets.wait_gone("victim")
+            self.assertEqual([], list((self.directory / "credentials").iterdir()))
+            log.seek(0)
+            self.assertEqual(bytes(limit), log.read())
+
+    def test_full_stderr_cannot_block_heartbeat_termination(self) -> None:
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb"), os.fdopen(writer, "wb"):
+            # Fill the pipe completely and leave its reader idle until exit.
+            capacity = fcntl.fcntl(writer, fcntl.F_GETPIPE_SZ)
+            self.assertEqual(capacity, os.write(writer, b"x" * capacity))
+            process = self.launch(
+                "ping-once-and-wait",
+                track=True,
+                heartbeat_timeout_ms=250,
+                stderr=writer,
+            )
+            _wait_for(self.directory / "heartbeat-started")
+            self.assert_exit(process, EOF_EXIT)
+            self.assertTrue(os.get_blocking(writer))
+            self.targets.wait_gone("daemon")
+            self.targets.wait_gone("victim")
+
     def test_startup_without_a_heartbeat_retires_daemon_children_and_lock(self) -> None:
         process = self.launch(
             "register-and-wait",
+            track=True,
             startup_heartbeat_timeout_ms=3_000,
             heartbeat_timeout_ms=200,
         )
-        daemon_pid = _read_pid(self.directory / "daemon.pid")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
         _wait_for(self.directory / "registered")
         (self.directory / "operation-leases" / "active").touch(mode=0o600)
         (self.directory / "retire.request").touch(mode=0o600)
@@ -820,8 +990,8 @@ class ProcessGuardTest(unittest.TestCase):
                 fcntl.flock(lifetime.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         _, stderr = self.assert_exit(process, EOF_EXIT)
         self.assertIn("daemon heartbeat timed out", stderr)
-        _wait_gone(daemon_pid)
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("daemon")
+        self.targets.wait_gone("victim")
         with (self.directory / "lifetime.lock").open("r+") as lifetime:
             fcntl.flock(lifetime.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(lifetime.fileno(), fcntl.LOCK_UN)
@@ -829,17 +999,15 @@ class ProcessGuardTest(unittest.TestCase):
     def test_missing_steady_state_heartbeat_retires_ready_generation(self) -> None:
         process = self.launch(
             "ping-once-and-wait",
+            track=True,
             heartbeat_timeout_ms=250,
         )
-        daemon_pid = _read_pid(self.directory / "daemon.pid")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
         _wait_for(self.directory / "heartbeat-started")
 
         _, stderr = self.assert_exit(process, EOF_EXIT)
         self.assertIn("daemon heartbeat timed out", stderr)
-        _wait_gone(daemon_pid)
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("daemon")
+        self.targets.wait_gone("victim")
 
     def test_ongoing_heartbeats_renew_the_steady_state_lease(self) -> None:
         process = self.launch(
@@ -854,27 +1022,21 @@ class ProcessGuardTest(unittest.TestCase):
         )
 
     def test_owner_private_retire_request_cleans_generation_without_a_pid(self) -> None:
-        process = self.launch("register-and-wait")
-        daemon_pid = _read_pid(self.directory / "daemon.pid")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("register-and-wait", track=True)
         _wait_for(self.directory / "registered")
 
         (self.directory / "retire.request").touch(mode=0o600)
 
         _, stderr = self.assert_exit(process, EOF_EXIT)
         self.assertIn("generation retirement requested", stderr)
-        _wait_gone(daemon_pid)
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("daemon")
+        self.targets.wait_gone("victim")
         with (self.directory / "lifetime.lock").open("r+") as lifetime:
             fcntl.flock(lifetime.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(lifetime.fileno(), fcntl.LOCK_UN)
 
     def test_symlink_retire_request_is_never_followed_and_fails_closed(self) -> None:
-        process = self.launch("register-and-wait")
-        daemon_pid = _read_pid(self.directory / "daemon.pid")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("register-and-wait", track=True)
         _wait_for(self.directory / "registered")
         outside = self.directory / "outside"
         outside.write_text("unchanged")
@@ -882,16 +1044,13 @@ class ProcessGuardTest(unittest.TestCase):
 
         _, stderr = self.assert_exit(process, EOF_EXIT)
         self.assertIn("invalid retire request", stderr)
-        _wait_gone(daemon_pid)
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("daemon")
+        self.targets.wait_gone("victim")
         self.assertEqual("unchanged", outside.read_text())
         self.assertTrue((self.directory / "retire.request").is_symlink())
 
     def test_retirement_waits_for_every_operation_lease_to_be_removed(self) -> None:
-        process = self.launch("register-and-wait")
-        daemon_pid = _read_pid(self.directory / "daemon.pid")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("register-and-wait", track=True)
         _wait_for(self.directory / "registered")
         lease = self.directory / "operation-leases" / "active"
         lease.touch(mode=0o600)
@@ -899,19 +1058,16 @@ class ProcessGuardTest(unittest.TestCase):
 
         time.sleep(0.2)
         self.assertIsNone(process.poll())
-        self.assertTrue(_is_alive(daemon_pid))
-        self.assertTrue(_is_alive(victim_pid))
+        self.assertTrue(self.targets.is_alive("daemon"))
+        self.assertTrue(self.targets.is_alive("victim"))
 
         lease.unlink()
         self.assert_exit(process, EOF_EXIT)
-        _wait_gone(daemon_pid)
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("daemon")
+        self.targets.wait_gone("victim")
 
     def test_unexpected_lease_entry_is_busy_and_never_followed(self) -> None:
-        process = self.launch("register-and-wait")
-        daemon_pid = _read_pid(self.directory / "daemon.pid")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("register-and-wait", track=True)
         _wait_for(self.directory / "registered")
         outside = self.directory / "outside-lease-target"
         outside.write_text("unchanged")
@@ -925,15 +1081,12 @@ class ProcessGuardTest(unittest.TestCase):
 
         lease.unlink()
         self.assert_exit(process, EOF_EXIT)
-        _wait_gone(daemon_pid)
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("daemon")
+        self.targets.wait_gone("victim")
         self.assertEqual("unchanged", outside.read_text())
 
     def test_invalid_lease_directory_fails_safe_until_repaired(self) -> None:
-        process = self.launch("register-and-wait")
-        daemon_pid = _read_pid(self.directory / "daemon.pid")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("register-and-wait", track=True)
         _wait_for(self.directory / "registered")
         operation_leases = self.directory / "operation-leases"
         operation_leases.chmod(0o755)
@@ -945,16 +1098,16 @@ class ProcessGuardTest(unittest.TestCase):
         operation_leases.chmod(0o700)
         _, stderr = self.assert_exit(process, EOF_EXIT)
         self.assertIn("invalid operation lease directory", stderr)
-        _wait_gone(daemon_pid)
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("daemon")
+        self.targets.wait_gone("victim")
 
     def test_unregister_releases_group_from_guard_ownership(self) -> None:
-        process = self.launch("unregister")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("unregister", track=True)
 
         self.assert_exit(process, 0)
-        self.assertTrue(_is_alive(victim_pid))
+        _send_signal(self.targets.get("victim"), signal.SIGUSR1)
+        _wait_signals(self.directory, bytes([signal.SIGUSR1]))
+        self.assertTrue(self.targets.is_alive("victim"))
 
     def test_daemon_cannot_register_its_own_process_group(self) -> None:
         process = self.launch("invalid-registration")
@@ -1086,13 +1239,11 @@ class ProcessGuardTest(unittest.TestCase):
         self.assertFalse((self.directory / "host-eof-command-ran").exists())
 
     def test_protocol_signals_escalate_a_term_resistant_registered_group(self) -> None:
-        process = self.launch("signal-escalation")
-        victim_pid = _read_pid(self.directory / "victim.pid")
-        self.victim_pids.append(victim_pid)
+        process = self.launch("signal-escalation", track=True)
 
         self.assert_exit(process, 0)
         self.assertEqual("yes", (self.directory / "escalated").read_text())
-        _wait_gone(victim_pid)
+        self.targets.wait_gone("victim")
 
     def test_daemon_control_requests_have_kernel_receive_and_send_deadlines(self) -> None:
         process = self.launch("control-deadlines")
@@ -1113,6 +1264,9 @@ if __name__ == "__main__":
         # Let process exit close the control socket for normal daemon exits.
         control = socket.socket(fileno=int(os.environ[CONTROL_FD_ENV]))
         os._exit(_helper(sys.argv[2:], control))
+    if len(sys.argv) >= 2 and sys.argv[1] == "--victim":
+        channel = socket.socket(fileno=int(sys.argv[3]))
+        _victim(Path(sys.argv[2]), channel, sys.argv[4], sys.argv[5] == "move")
     if len(sys.argv) >= 2 and sys.argv[1] == "--host-payload":
         raise SystemExit(_host_payload(sys.argv[2:]))
     unittest.main()

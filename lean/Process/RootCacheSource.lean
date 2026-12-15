@@ -386,6 +386,34 @@ theorem launched_wait_refines_reaping
   exact Process.CompletionSource.retained_root_observation_refines names io native children memory
     owner pid identity lease readable knowledge before after observation rooted
 
+theorem launched_cached_root_refines_reaping
+    (io : MonadSemantics IO ResourceState)
+    (memory : Memory.Boundary (Option RootEffects.Observation) ResourceState io)
+    (owner : LaunchCleanupOwner) (handle : Handle) (registration : Guard.Registration.Registration)
+    (stdout : PumpEffects.Worker .stdout) (stderr : PumpEffects.Worker .stderr)
+    (pid : UInt32) (identity : Nat)
+    (source : handle.LaunchedFrom owner registration stdout stderr)
+    (knowledge : owner.RootControl (fun mutex _ =>
+      (∀ world cached, memory.contents mutex world cached → RootKnowledgeInvariant pid identity world cached) ∧
+      (∀ first last, memory.leave mutex first last → ResourceAdvance [] first last)))
+    (before after : ResourceState) (observation : RootEffects.Observation)
+    (execution : handle.ReadsCachedRoot io before observation after) :
+    observation.pid = pid ∧ after.kernel.rootReaped identity = true := by
+  unfold Handle.ReadsCachedRoot Handle.cachedRoot at execution
+  rw [source.2.2.2.2.2.2.2.1] at execution
+  obtain ⟨readAt, cached, read, returned⟩ := io.bind_inv execution
+  cases cached with
+  | none => cases (io.pure_inv returned).1
+  | some root =>
+    obtain ⟨same, unchanged⟩ := io.pure_inv returned
+    cases same
+    cases unchanged
+    obtain ⟨first, last, initial, final, _, left, contents, _, ran⟩ := memory.lock_inv read
+    obtain ⟨fromCache, unchanged⟩ := memory.get_inv ran
+    cases unchanged
+    obtain ⟨selected, reaped⟩ := knowledge.1 first initial contents observation fromCache.symm
+    exact ⟨selected, (knowledge.2 first after left).kernel.reaped identity reaped⟩
+
 theorem launched_poll_refines_reaping
     (names : ResourceNames) (io : MonadSemantics IO ResourceState) (native : RootBoundary names io)
     (children : Memory.Boundary (Option StdinEffects.ChildState) ResourceState io)

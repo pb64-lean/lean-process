@@ -54,6 +54,18 @@ private def expectClosed (descriptor : Fd) (message : String) : IO Unit := do
   | .error _ => pure ()
   | .ok _ => fail message
 
+private def testAtomicCloseOnExec : IO Unit := do
+  expect (Constants.sockCloexec != 0) "Linux socketpair lacks SOCK_CLOEXEC"
+  let pair ← fromSys "create close-on-exec socketpair" (← socketPair 0 2_000)
+  try
+    for descriptor in [pair.guard, pair.child] do
+      let flags ← fromSys "get socket descriptor flags"
+        (← Native.fcntlGetRaw descriptor Constants.fGetFd)
+      expect ((flags &&& Constants.fdCloexec) != 0) "socket created without FD_CLOEXEC"
+  finally
+    discard <| closeLinuxConsumed pair.guard
+    discard <| closeLinuxConsumed pair.child
+
 private def testInvalidOwnedPairInputConsumesEndpoints : IO Unit := do
   let seed ← fromSys "invalid-input seed socketpair" (← socketPair 0 2_000)
   match ← configureOwnedSocketPairForTesting seed 0 0 fun _ _ =>
@@ -141,6 +153,7 @@ private def runDiagnosticCase
 
 def run : IO Unit := do
   setPrivateUmask
+  testAtomicCloseOnExec
   testInvalidOwnedPairInputConsumesEndpoints
   runDiagnosticCase .guard Errno.io "guard-eio"
   runDiagnosticCase .guard Errno.interrupted "guard-eintr"

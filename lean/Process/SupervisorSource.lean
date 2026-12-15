@@ -428,10 +428,8 @@ private theorem wait_preserves (base : MonadSemantics BaseIO world) (io : MonadS
     | error error => cases (io.pure_inv continued).2; exact unchanged
     | ok waited =>
       dsimp only at continued
-      split at continued
-      · cases (io.pure_inv continued).2; exact unchanged
-      · split at continued
-        all_goals cases (io.pure_inv continued).2; exact unchanged
+      repeat' split at continued
+      all_goals cases (io.pure_inv continued).2; exact unchanged
 
 private theorem stat_preserves (base : MonadSemantics BaseIO world) (io : MonadSemantics IO world)
     (errors : ExceptionBoundary IO io) (observe : world → value) (native : AmbientNative base io errors observe)

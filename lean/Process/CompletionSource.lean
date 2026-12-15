@@ -948,14 +948,13 @@ theorem managed_finish_provenance (semantics : MonadSemantics IO world)
   | ok child =>
     dsimp only at returned
     split at returned
-    · obtain ⟨_, _, _, returned⟩ := semantics.bind_inv returned
-      cases (semantics.pure_inv returned).1
+    · obtain ⟨_, _, _, draining⟩ := semantics.bind_inv returned
+      obtain ⟨_, _, _, returned⟩ := semantics.bind_inv draining
+      split at returned <;> cases (semantics.pure_inv returned).1
     · cases body with
       | error error =>
         split at returned <;> try contradiction
         · cases (semantics.pure_inv returned).1
-        · obtain ⟨_, _, _, returned⟩ := semantics.bind_inv returned
-          cases (semantics.pure_inv returned).1
       | ok body =>
         rcases body with ⟨released, stdout, stderr⟩
         split at returned <;> try contradiction
@@ -1094,61 +1093,96 @@ theorem finish_publish_success (semantics : MonadSemantics IO world)
     rw [state, storedState]
     exact ⟨actualFinish, rfl⟩
 
-/-- Await success uses an already retained observation or the actual positive child wait. -/
+/-- The locked settlement rechecks the exact root observed before acquiring the lock. -/
 theorem await_body_root_provenance (semantics : MonadSemantics IO world)
     (memory : Memory.Boundary OperationState world semantics)
-    (handle : Handle) (before after : world × OperationState) (completion : Completion)
-    (execution : handle.ExecutesAwaitBody memory.atomic before (.ok completion) after) :
-    ∃ root retained finishBefore,
+    (handle : Handle) (root : RootEffects.Observation) (before after : world × OperationState) (completion : Completion)
+    (execution : handle.ExecutesAwaitBody memory.atomic root before (.ok completion) after) :
+    ∃ retained finishBefore,
       handle.Finishes semantics root retained finishBefore completion after.1 ∧
       after.2 = .terminal (.ok completion) ∧
       (before.2 = .exited root retained ∨
-        (before.2 = .live ∧ retained = none ∧ ∃ child readAt,
-          handle.ReadsChild semantics before.1 child readAt ∧
-          handle.WaitsRoot semantics readAt root finishBefore)) := by
+        (before.2 = .live ∧ retained = none ∧
+          handle.ReadsCachedRoot semantics before.1 root finishBefore)) := by
   obtain ⟨readStateAt, state, readState, continued⟩ := memory.atomic.bind_inv execution
   obtain ⟨same, unchanged⟩ := memory.get_inv readState
   cases unchanged
   cases state with
   | terminal result =>
     cases result <;> cases (memory.atomic.pure_inv continued).1
-  | exited root retained =>
-    obtain ⟨finished, published⟩ := finish_publish_success semantics memory handle root retained
-      before after completion continued
-    exact ⟨root, retained, before.1, finished, published, .inl same.symm⟩
+  | exited actual retained =>
+    dsimp only at continued
+    split at continued
+    · rename_i matched
+      subst actual
+      obtain ⟨finished, published⟩ := finish_publish_success semantics memory handle root retained
+        before after completion continued
+      exact ⟨retained, before.1, finished, published, .inl same.symm⟩
+    · cases (memory.atomic.pure_inv continued).1
   | live =>
-    obtain ⟨readChildAt, child, childExecution, continued⟩ := memory.atomic.bind_inv continued
-    obtain ⟨_, readChild⟩ := memory.lift_inv childExecution
-    cases child with
-    | none => cases (memory.atomic.pure_inv continued).1
-    | some child =>
-      obtain ⟨waitedAt, waited, waitExecution, continued⟩ := memory.atomic.bind_inv continued
-      obtain ⟨_, waitChild⟩ := memory.lift_inv waitExecution
-      cases waited with
-      | error error =>
-        obtain ⟨_, _, _, returned⟩ := memory.atomic.bind_inv continued
-        cases (memory.atomic.pure_inv returned).1
-      | ok root =>
+    obtain ⟨cachedAt, cached, cacheExecution, continued⟩ := memory.atomic.bind_inv continued
+    obtain ⟨_, cachedRoot⟩ := memory.lift_inv cacheExecution
+    cases cached with
+    | error error =>
+      obtain ⟨_, _, _, returned⟩ := memory.atomic.bind_inv continued
+      cases (memory.atomic.pure_inv returned).1
+    | ok actual =>
+      dsimp only at continued
+      split at continued
+      · rename_i matched
+        subst actual
         obtain ⟨publishedAt, published, stored, continued⟩ := memory.atomic.bind_inv continued
         cases published
         have stored := memory.set_inv stored
         obtain ⟨finished, terminal⟩ := finish_publish_success semantics memory handle root none
           publishedAt after completion continued
-        refine ⟨root, none, publishedAt.1, finished, terminal, .inr
-          ⟨same.symm, rfl, child, readChildAt.1, readChild, ?_⟩⟩
-        simpa only [stored, Handle.WaitsRoot] using waitChild
+        refine ⟨none, publishedAt.1, finished, terminal, .inr
+          ⟨same.symm, rfl, ?_⟩⟩
+        simpa only [stored, Handle.ReadsCachedRoot] using cachedRoot
+      · cases (memory.atomic.pure_inv continued).1
 
 theorem await_checked_has_locked_execution (semantics : MonadSemantics IO world)
     (memory : Memory.Boundary OperationState world semantics)
     (handle : Handle) (before after : world) (completion : Completion)
     (execution : semantics.execute handle.awaitChecked before (.ok completion) after) :
-    ∃ first last initial final,
-      handle.OperationCell (fun mutex => memory.enter mutex before first ∧
+    ∃ first last initial final root,
+      handle.OperationCell (fun mutex =>
+        (∃ observedAt, handle.WaitsRoot semantics before root observedAt ∧
+          memory.enter mutex observedAt first) ∧
         memory.leave mutex last after ∧ memory.contents mutex first initial ∧
         memory.contents mutex last final) ∧
-      handle.ExecutesAwaitBody memory.atomic (first, initial) (.ok completion) (last, final) := by
-  obtain ⟨first, last, initial, final, entered, left, initialCell, finalCell, ran⟩ := memory.lock_inv execution
-  exact ⟨first, last, initial, final, ⟨entered, left, initialCell, finalCell⟩, ran⟩
+      handle.ExecutesAwaitBody memory.atomic root (first, initial) (.ok completion) (last, final) := by
+  obtain ⟨observedAt, observed, waited, continued⟩ := semantics.bind_inv execution
+  cases observed with
+  | error error =>
+    obtain ⟨_, _, _, returned⟩ := semantics.bind_inv continued
+    cases (semantics.pure_inv returned).1
+  | ok root =>
+    obtain ⟨first, last, initial, final, entered, left, initialCell, finalCell, ran⟩ := memory.lock_inv continued
+    exact ⟨first, last, initial, final, root, ⟨⟨observedAt, waited, entered⟩,
+      left, initialCell, finalCell⟩, ran⟩
+
+/-- The pre-lock wait and locked settlement use the same observation. -/
+theorem await_checked_root_provenance (semantics : MonadSemantics IO world)
+    (memory : Memory.Boundary OperationState world semantics)
+    (handle : Handle) (before after : world) (completion : Completion)
+    (execution : semantics.execute handle.awaitChecked before (.ok completion) after) :
+    ∃ first last initial root retained finishBefore,
+      handle.OperationCell (fun mutex =>
+        (∃ observedAt, handle.WaitsRoot semantics before root observedAt ∧
+          memory.enter mutex observedAt first) ∧
+        memory.leave mutex last after ∧ memory.contents mutex first initial ∧
+        memory.contents mutex last (.terminal (.ok completion))) ∧
+      handle.Finishes semantics root retained finishBefore completion last ∧
+      (initial = .exited root retained ∨
+        (initial = .live ∧ retained = none ∧
+          handle.ReadsCachedRoot semantics first root finishBefore)) := by
+  obtain ⟨first, last, initial, final, root, locked, ran⟩ :=
+    await_checked_has_locked_execution semantics memory handle before after completion execution
+  obtain ⟨retained, finishBefore, finished, terminal, origin⟩ :=
+    await_body_root_provenance semantics memory handle root (first, initial) (last, final) completion ran
+  dsimp only at terminal
+  exact ⟨first, last, initial, root, retained, finishBefore, terminal ▸ locked, finished, origin⟩
 
 theorem try_await_body_root_provenance (semantics : MonadSemantics IO world)
     (memory : Memory.Boundary OperationState world semantics)
@@ -1158,9 +1192,8 @@ theorem try_await_body_root_provenance (semantics : MonadSemantics IO world)
       handle.Finishes semantics root retained finishBefore completion after.1 ∧
       after.2 = .terminal (.ok completion) ∧
       (before.2 = .exited root retained ∨
-        (before.2 = .live ∧ retained = none ∧ ∃ child readAt,
-          handle.ReadsChild semantics before.1 child readAt ∧
-          handle.PollsRoot semantics readAt root finishBefore)) := by
+        (before.2 = .live ∧ retained = none ∧
+          handle.PollsRoot semantics before.1 root finishBefore)) := by
   obtain ⟨readStateAt, state, readState, continued⟩ := memory.atomic.bind_inv execution
   obtain ⟨same, unchanged⟩ := memory.get_inv readState
   cases unchanged
@@ -1179,36 +1212,31 @@ theorem try_await_body_root_provenance (semantics : MonadSemantics IO world)
         before after completion finished
       exact ⟨root, retained, before.1, finished, published, .inl same.symm⟩
   | live =>
-    obtain ⟨readChildAt, child, childExecution, continued⟩ := memory.atomic.bind_inv continued
-    obtain ⟨_, readChild⟩ := memory.lift_inv childExecution
-    cases child with
-    | none => cases (memory.atomic.pure_inv continued).1
-    | some child =>
-      obtain ⟨polledAt, polled, pollExecution, continued⟩ := memory.atomic.bind_inv continued
-      obtain ⟨_, pollChild⟩ := memory.lift_inv pollExecution
-      cases polled with
-      | error error =>
-        obtain ⟨_, _, _, returned⟩ := memory.atomic.bind_inv continued
-        cases (memory.atomic.pure_inv returned).1
-      | ok observed =>
-        cases observed with
-        | none => cases (memory.atomic.pure_inv continued).1
-        | some root =>
-          obtain ⟨publishedAt, published, stored, continued⟩ := memory.atomic.bind_inv continued
-          cases published
-          have stored := memory.set_inv stored
-          obtain ⟨finishedAt, result, finished, returned⟩ := memory.atomic.bind_inv continued
-          cases result with
-          | error error => cases (memory.atomic.pure_inv returned).1
-          | ok result =>
-            obtain ⟨sameResult, unchanged⟩ := memory.atomic.pure_inv returned
-            cases sameResult
-            cases unchanged
-            obtain ⟨finished, terminal⟩ := finish_publish_success semantics memory handle root none
-              publishedAt after completion finished
-            refine ⟨root, none, publishedAt.1, finished, terminal, .inr
-              ⟨same.symm, rfl, child, readChildAt.1, readChild, ?_⟩⟩
-            simpa only [stored, Handle.PollsRoot] using pollChild
+    obtain ⟨polledAt, polled, pollExecution, continued⟩ := memory.atomic.bind_inv continued
+    obtain ⟨_, pollChild⟩ := memory.lift_inv pollExecution
+    cases polled with
+    | error error =>
+      obtain ⟨_, _, _, returned⟩ := memory.atomic.bind_inv continued
+      cases (memory.atomic.pure_inv returned).1
+    | ok observed =>
+      cases observed with
+      | none => cases (memory.atomic.pure_inv continued).1
+      | some root =>
+        obtain ⟨publishedAt, published, stored, continued⟩ := memory.atomic.bind_inv continued
+        cases published
+        have stored := memory.set_inv stored
+        obtain ⟨finishedAt, result, finished, returned⟩ := memory.atomic.bind_inv continued
+        cases result with
+        | error error => cases (memory.atomic.pure_inv returned).1
+        | ok result =>
+          obtain ⟨sameResult, unchanged⟩ := memory.atomic.pure_inv returned
+          cases sameResult
+          cases unchanged
+          obtain ⟨finished, terminal⟩ := finish_publish_success semantics memory handle root none
+            publishedAt after completion finished
+          refine ⟨root, none, publishedAt.1, finished, terminal, .inr
+            ⟨same.symm, rfl, ?_⟩⟩
+          simpa only [stored, Handle.PollsRoot] using pollChild
 
 theorem try_await_checked_has_locked_execution (semantics : MonadSemantics IO world)
     (memory : Memory.Boundary OperationState world semantics)
@@ -1241,8 +1269,27 @@ theorem terminate_body_finish_provenance (io : MonadSemantics IO world)
     obtain ⟨observedAt, observed, _, continued⟩ := memory.atomic.bind_inv continued
     cases stopped with
     | error error =>
-      obtain ⟨_, _, _, returned⟩ := memory.atomic.bind_inv continued
-      cases (memory.atomic.pure_inv returned).1
+      cases observed with
+      | none =>
+        dsimp only [fromRegistrar, Except.mapError, Handle.retainTerminationFailure] at continued
+        split at continued
+        · cases (memory.atomic.pure_inv continued).1
+        · obtain ⟨_, _, _, returned⟩ := memory.atomic.bind_inv continued
+          cases (memory.atomic.pure_inv returned).1
+      | some observed =>
+        cases observed with
+        | error _ =>
+          obtain ⟨_, _, _, returned⟩ := memory.atomic.bind_inv continued
+          cases (memory.atomic.pure_inv returned).1
+        | ok root =>
+          dsimp only [fromRegistrar, Except.mapError, Handle.retainTerminationFailure] at continued
+          split at continued
+          · obtain ⟨_, _, _, returned⟩ := memory.atomic.bind_inv continued
+            cases (memory.atomic.pure_inv returned).1
+          · obtain ⟨publishedAt, published, _, continued⟩ := memory.atomic.bind_inv continued
+            cases published
+            exact ⟨root, some (.registrar error), publishedAt.1,
+              finish_publish_success io memory handle root (some (.registrar error)) publishedAt after completion continued⟩
     | ok stopped =>
       cases stopped
       obtain ⟨selectedAt, selected, _, continued⟩ := memory.atomic.bind_inv continued
@@ -1504,6 +1551,27 @@ theorem child_read_refines_ownership
   exact ChildRetirement.ActiveValid.advance names pid identity lease child first after valid
     (unlock first left)
 
+theorem child_try_read_refines_ownership
+    (names : ResourceNames) (io : MonadSemantics IO ResourceState)
+    (memory : Memory.Boundary (Option StdinEffects.ChildState) ResourceState io)
+    (handle : Handle) (pid : UInt32) (identity lease : Nat)
+    (before after : ResourceState) (child : StdinEffects.ChildState)
+    (ownedCell : handle.ChildCell (fun mutex => ∀ locked state,
+      memory.enter mutex before locked → memory.contents mutex locked state →
+        ∀ child, state = some child → ChildRetirement.ActiveValid names pid identity lease locked child))
+    (unlock : handle.ChildCell (fun mutex => ∀ locked,
+      memory.leave mutex locked after → ResourceAdvance [] locked after))
+    (execution : handle.TryReadsChild io before child after) :
+    ChildRetirement.ActiveValid names pid identity lease after child := by
+  obtain ⟨first, last, initial, final, entered, left, initialCell, _, ran⟩ := memory.try_lock_inv execution
+  obtain ⟨same, unchanged⟩ := memory.get_inv ran
+  have worldSame := congrArg Prod.fst unchanged
+  dsimp only at worldSame
+  subst last
+  have valid := ownedCell first initial entered initialCell child same.symm
+  exact ChildRetirement.ActiveValid.advance names pid identity lease child first after valid
+    (unlock first left)
+
 theorem retained_child_read_refines_ownership
     (names : ResourceNames) (io : MonadSemantics IO ResourceState)
     (memory : Memory.Boundary (Option StdinEffects.ChildState) ResourceState io)
@@ -1537,10 +1605,11 @@ theorem retained_child_try_read_refines_ownership (names : ResourceNames) (io : 
   exact ChildRetirement.ActiveValid.advance names pid identity lease child first after valid
     (control.unlock first after left)
 
-theorem retained_root_sample_provenance (io : MonadSemantics IO world)
-    (owner : LaunchCleanupOwner) (before after : world) (observation : RootEffects.Observation)
-    (execution : owner.SamplesRoot io before (.ok observation) after) :
-    ∃ readAt child, owner.ReadsChild io before child readAt ∧
+private theorem sample_child_exit_provenance (io : MonadSemantics IO world)
+    (children : Std.Mutex (Option StdinEffects.ChildState))
+    (before after : world) (observation : RootEffects.Observation)
+    (execution : io.execute (sampleChildExit children) before (.ok observation) after) :
+    ∃ readAt child, io.execute (children.atomically get) before (some child) readAt ∧
       RootEffects.ChildWait io child readAt observation after := by
   obtain ⟨readAt, child, read, continued⟩ := io.bind_inv execution
   cases child with
@@ -1554,6 +1623,52 @@ theorem retained_root_sample_provenance (io : MonadSemantics IO world)
       cases same
       cases state
       exact ⟨readAt, child, read, waitedExecution⟩
+
+theorem retained_root_sample_provenance (io : MonadSemantics IO world)
+    (owner : LaunchCleanupOwner) (before after : world) (observation : RootEffects.Observation)
+    (execution : owner.SamplesRoot io before (.ok observation) after) :
+    ∃ readAt child, owner.ReadsChild io before child readAt ∧
+      RootEffects.ChildWait io child readAt observation after := by
+  exact sample_child_exit_provenance io _ before after observation execution
+
+/-- A wait either replays this exact receipt or reads and waits on the actual child. -/
+theorem wait_root_provenance (io : MonadSemantics IO world)
+    (memory : Memory.Boundary (Option RootEffects.Observation) world io)
+    (handle : Handle) (before after : world) (root : RootEffects.Observation)
+    (execution : handle.WaitsRoot io before root after) :
+    handle.RootCell (fun mutex => ∃ first last,
+      memory.enter mutex before first ∧ memory.leave mutex last after ∧
+      memory.contents mutex last (some root) ∧
+      ((memory.contents mutex first (some root) ∧ last = first) ∨
+        (memory.contents mutex first none ∧ ∃ readAt child,
+          handle.ReadsChild io first child readAt ∧ RootEffects.ChildWait io child readAt root last))) := by
+  obtain ⟨first, last, initial, final, entered, left, initialCell, finalCell, ran⟩ :=
+    memory.lock_inv execution
+  obtain ⟨readAt, cached, read, continued⟩ := memory.atomic.bind_inv ran
+  obtain ⟨same, unchanged⟩ := memory.get_inv read
+  cases unchanged
+  dsimp only at same
+  subst initial
+  cases cached with
+  | some cached =>
+    obtain ⟨value, state⟩ := memory.atomic.pure_inv continued
+    cases value
+    cases state
+    exact ⟨first, first, entered, left, finalCell, .inl ⟨initialCell, rfl⟩⟩
+  | none =>
+    obtain ⟨sampledAt, result, sampled, continued⟩ := memory.atomic.bind_inv continued
+    obtain ⟨_, sampled⟩ := memory.lift_inv sampled
+    cases result with
+    | error error => cases (memory.atomic.pure_inv continued).1
+    | ok observed =>
+      obtain ⟨storedAt, ignored, stored, returned⟩ := memory.atomic.bind_inv continued
+      cases ignored
+      obtain ⟨value, state⟩ := memory.atomic.pure_inv returned
+      cases value
+      rw [memory.set_inv stored] at state
+      cases state
+      exact ⟨first, _, entered, left, finalCell, .inr ⟨initialCell,
+        sample_child_exit_provenance io _ _ _ _ sampled⟩⟩
 
 theorem retained_root_sample_refines
     (names : ResourceNames) (io : MonadSemantics IO ResourceState) (native : RootBoundary names io)
@@ -2421,10 +2536,8 @@ theorem await_checked_local_retirement
     (control : ManagedLocalControl names base io handle resources)
     (before after : ResourceState) (completion : Completion)
     (execution : io.execute handle.awaitChecked before (.ok completion) after) : LocalRetired handle resources after := by
-  obtain ⟨first, last, initial, final, locked, ran⟩ :=
-    await_checked_has_locked_execution io control.operationMemory handle before after completion execution
-  obtain ⟨root, retained, finishBefore, finished, _, _⟩ :=
-    await_body_root_provenance io control.operationMemory handle (first, initial) (last, final) completion ran
+  obtain ⟨first, last, initial, root, retained, finishBefore, locked, finished, _⟩ :=
+    await_checked_root_provenance io control.operationMemory handle before after completion execution
   exact (control.finish names base io handle resources root retained finishBefore last completion finished).advance
     handle resources last after (control.operationFrames.leave _ last after locked.2.1)
 
@@ -2523,10 +2636,8 @@ theorem await_checked_retirement (names : ResourceNames) (base : MonadSemantics 
     (control : ManagedControl names base io handle resources) (before after : ResourceState) (completion : Completion)
     (execution : io.execute handle.awaitChecked before (.ok completion) after) :
     ManagedRetired handle resources control.pidfdLease after := by
-  obtain ⟨first, last, initial, final, locked, ran⟩ :=
-    await_checked_has_locked_execution io control.operationMemory handle before after completion execution
-  obtain ⟨root, retained, finishBefore, finished, _, _⟩ :=
-    await_body_root_provenance io control.operationMemory handle (first, initial) (last, final) completion ran
+  obtain ⟨first, last, initial, root, retained, finishBefore, locked, finished, _⟩ :=
+    await_checked_root_provenance io control.operationMemory handle before after completion execution
   exact (control.finish names base io handle resources root retained finishBefore last completion finished).advance
     handle resources control.pidfdLease last after (control.operationFrames.leave _ last after locked.2.1)
 

@@ -1,4 +1,6 @@
-import Process.Managed
+module
+
+import all Process.Managed
 import ProcessGuard.App
 import Std.Internal.UV.System
 
@@ -67,7 +69,7 @@ private def parseRegisterPid (line : String) : IO String := do
   | _ => fail s!"expected REGISTER, got {line}"
 
 private def serveNaturalExit
-    (descriptor : Fd) (events : IO.Ref (Array String)) : IO Unit := do
+    (descriptor : Fd) (events : IO.Ref (Array String)) (retryRelease : Bool := false) : IO Unit := do
   discard <| parseRegisterPid (← request descriptor events)
   send descriptor "OK REGISTERED 1\n"
   expectEq (← request descriptor events) "CONFIRM 1"
@@ -78,6 +80,13 @@ private def serveNaturalExit
   send descriptor "OK\n"
   expectEq (← request descriptor events) "RELEASE 1"
     "natural cleanup did not atomically prove and release absence"
+  if retryRelease then
+    -- Let the first KILL budget expire while the guard still owns the group.
+    IO.sleep 20
+    send descriptor "OK 1\n"
+    expectEq (← request descriptor events) "SIGNAL 1 KILL" "registration retry lost custody"
+    send descriptor "OK\n"
+    expectEq (← request descriptor events) "RELEASE 1" "registration retry omitted RELEASE"
   send descriptor "OK 0\n"
 
 private def servePumpFailureCleanup
@@ -218,8 +227,8 @@ private def serveGroupRevival (descriptor : Fd) (events : IO.Ref (Array String))
     expectEq (← request descriptor events) "CONFIRM 6" "group-revival confirmation changed"
     send descriptor "OK\n"
     expectEq (← request descriptor events) "SIGNAL 6 TERM" "first group-revival TERM changed"
-    expectEq (← fromSys "observe moved group" (← pidfdGroupIsAlive pinned)) false
-      "root did not leave its pinned group"
+    expectEq (← fromSys "observe moved group" (← pidfdGroupIsAlive pinned)) true
+      "an absent group with a live leader was releasable"
     match ← signalPidfdGroup pinned .term with
     | .error error => expectEq error Errno.noSuchProcess "moved-group TERM error changed"
     | .ok () => fail "moved group remained signalable"
@@ -449,8 +458,13 @@ def runManagedChild (slow : Bool := false) : IO UInt32 := do
 
 def runStdinEofChild : IO UInt32 := do
   let input ← IO.getStdin
-  let bytes ← input.read (USize.ofNat 1)
-  pure (if bytes.isEmpty then 31 else 32)
+  let output ← IO.getStdout
+  repeat
+    let bytes ← input.read 4096
+    if bytes.isEmpty then break
+    output.write bytes
+  output.flush
+  pure 31
 
 def runArgvProbeChild : IO UInt32 := do
   let stdout ← IO.getStdout
@@ -1055,12 +1069,10 @@ def testSinkFailureContainsAfterPersisting : IO Unit := do
     | .ok managed => pure managed
     | .error error => fail s!"sink-failure child did not launch: {repr error}"
   awaitTrue "injected pump failure" sinkFailed
-  IO.sleep 100
   match ← managed.await with
-  | .error (.pump .stdout detail) =>
-      expect (detail.contains "sink failed after log write")
-        "sink failure lost log-before-delivery classification"
-  | .error error => fail s!"sink failure changed result: {repr error}"
+  | .error (error@(.process "close exited child stdin" _)) =>
+      expect error.cleanupRetryable "permanent diagnostics hid retained stdin authority"
+  | .error error => fail s!"lost pending stdin cleanup: {repr error}"
   | .ok _ => fail "sink failure reported managed success"
   expectBytes (← IO.FS.readBinFile (runtime / "stdout.bin")) expectedStdout
     "sink failure occurred before the raw bytes reached the log"
@@ -1071,7 +1083,8 @@ def testSinkFailureContainsAfterPersisting : IO Unit := do
   expectEq (← stdinCloseAttempts.get) 1
     "pump failure did not retain the failed post-exit stdin owner"
   match ← managed.await with
-  | .error (.pump .stdout detail) =>
+  | .error (error@(.pump .stdout detail)) =>
+      expect (!error.cleanupRetryable) "permanent pump error requested another retry"
       expect (detail.contains "sink failed after log write")
         "terminal pump failure replay changed classification"
   | .error error => fail s!"terminal pump failure replay changed: {repr error}"
@@ -1115,6 +1128,85 @@ private partial def tryUntilDrainCompletes
         IO.sleep 1
         tryUntilDrainCompletes managed (remaining - 1)
   | result => pure result
+
+/-- Reject RELEASE after reaping, with either a paused pump or a failed stdin close. -/
+private def testFailedReleaseRetiresLocalOwners (terminate : Bool) : IO Unit := do
+  let runtime ← IO.FS.createTempDir
+  let pair ← fromSys "socketpair" (← socketPair 0 2_000)
+  let events ← IO.mkRef #[]
+  let server ← IO.asTask (do
+    discard <| parseRegisterPid (← request pair.guard events)
+    send pair.guard "OK REGISTERED 7\n"
+    expectEq (← request pair.guard events) "CONFIRM 7" "missing confirmation"
+    send pair.guard "OK\n"
+    expectEq (← request pair.guard events) (if terminate then "SIGNAL 7 TERM" else "SIGNAL 7 KILL")
+      "wrong signal before failed release"
+    send pair.guard "OK\n"
+    expectEq (← request pair.guard events) "RELEASE 7" "missing release"
+    send pair.guard "ERROR 22\n") Task.Priority.dedicated
+  let client ← Process.Guard.Client.Client.ofDescriptor pair.child
+  let app ← IO.appPath
+  let allowDrain ← IO.Promise.new
+  let stdinAttempts ← IO.mkRef 0
+  let dirAttempts ← IO.mkRef 0
+  let spec : Spec := {
+    environmentPolicy := fixtureEnvironmentPolicy
+    childHost := app
+    command := #[app.toString, "--managed-child"]
+    cwd := runtime
+    runtimeDirectory := runtime
+    stdoutLog := runtime / "stdout.bin"
+    stderrLog := runtime / "stderr.bin"
+    drainTimeoutMs := 20
+    stdoutEnd := some (awaitPromise allowDrain "lost pump release")
+    hooks := {
+      closeRuntimeDirectory := fun fd => do
+        dirAttempts.modify (· + 1)
+        close fd
+      closeStdinHandle := fun handle => do
+        stdinAttempts.modify (· + 1)
+        if terminate && (← stdinAttempts.get) == 1 then pure (.error Errno.io)
+        else closeWriteHandle handle
+    }
+  }
+  try
+    let managed ← match ← ({ client } : Launcher).launch spec with
+      | .ok handle => pure handle
+      | .error error => fail s!"failed-release fixture did not launch: {repr error}"
+    if terminate then
+      match ← managed.terminate with
+      | .error (error@(.process "close exited child stdin" _)) =>
+          expect error.cleanupRetryable "failed RELEASE hid pending stdin"
+      | result => fail s!"expected retryable stdin failure, got {repr result}"
+      expectEq (← dirAttempts.get) 1 "failed RELEASE stranded the directory"
+    match ← managed.await with
+    | .error (error@(.pumpDrainTimedOut 20)) =>
+        expect error.cleanupRetryable "failed RELEASE hid the pump timeout"
+    | result => fail s!"expected pending pump drain, got {repr result}"
+    expect (← managed.snapshot).uncertain "permanent RELEASE failure allowed success"
+    expectEq (← stdinAttempts.get) (if terminate then 2 else 1) "stdin ownership was lost"
+    expectEq (← dirAttempts.get) 1 "directory was not retired exactly once"
+    expect (← managed.child.atomically get).isNone "retired stdin still had a child owner"
+    discard <| fromSys "paused pump must still own stdout" (← statDescriptor managed.stdoutLog)
+    allowDrain.resolve ()
+    match ← tryUntilDrainCompletes managed with
+    | .error (error@(.registrar (.guard .release (.rejected _ 22)))) =>
+        expect (!error.cleanupRetryable) "settled rejection was still retryable"
+    | result => fail s!"lost original RELEASE diagnostic: {repr result}"
+    for fd in [managed.stdoutLog, managed.stderrLog, managed.runtimeDirectory.descriptor] do
+      expect (← statDescriptor fd).toOption.isNone "terminal rejection left an open descriptor"
+    expectBytes (← IO.FS.readBinFile spec.stderrLog) childStderr "failed RELEASE lost stderr"
+    match ← managed.terminate with
+    | .error (.registrar (.guard .release (.rejected _ 22))) => pure ()
+    | result => fail s!"failed RELEASE replay changed: {repr result}"
+    expectEq (← events.get).size 4 "failed RELEASE replayed guard cleanup"
+    expectEq (← dirAttempts.get) 1 "failed RELEASE replayed directory retirement"
+    awaitTask server
+  finally
+    allowDrain.resolve ()
+    discard <| client.close
+    closeIgnoringErrors pair.guard
+    IO.FS.removeDirAll runtime
 
 def testTryAwaitResumesAfterDrainTimeout : IO Unit := do
   let runtime ← IO.FS.createTempDir
@@ -1182,10 +1274,11 @@ def testRuntimeDirectoryCloseErrorIsOneShot : IO Unit := do
   let runtime ← IO.FS.createTempDir
   let pair ← fromSys "socketpair" (← socketPair 0 2_000)
   let events ← IO.mkRef #[]
-  let server ← IO.asTask (serveNaturalExit pair.guard events) Task.Priority.dedicated
+  let server ← IO.asTask (serveNaturalExit pair.guard events true) Task.Priority.dedicated
   let client ← Process.Guard.Client.Client.ofDescriptor pair.child
   let app ← IO.appPath
   let closeAttempts ← IO.mkRef 0
+  let allowDrain ← IO.Promise.new
   let launcher : Launcher := { client }
   let spec : Spec := {
     environmentPolicy := fixtureEnvironmentPolicy,
@@ -1197,8 +1290,9 @@ def testRuntimeDirectoryCloseErrorIsOneShot : IO Unit := do
     stderrLog := runtime / "stderr.bin"
     startupTimeoutMs := 2_000
     termTimeoutMs := 200
-    killTimeoutMs := 200
-    drainTimeoutMs := 2_000
+    killTimeoutMs := 10
+    drainTimeoutMs := 20
+    stdoutEnd := some (awaitPromise allowDrain "drain permission dropped")
     hooks := {
       closeRuntimeDirectory := fun descriptor => do
         closeAttempts.modify (· + 1)
@@ -1211,7 +1305,23 @@ def testRuntimeDirectoryCloseErrorIsOneShot : IO Unit := do
     match ← launcher.launch spec with
     | .ok managed => pure managed
     | .error error => fail s!"runtime-close child did not launch: {repr error}"
-  match ← managed.await with
+  try
+    match ← managed.await with
+    | .error (error@(.registrar (.remainedAlive _))) =>
+        expect error.cleanupRetryable "runtime close hid retained registration"
+    | .error error => fail s!"registration retry classification changed: {repr error}"
+    | .ok _ => fail "live registration reported success"
+    expectEq (← managed.snapshot).phase .rootExited "missing RELEASE advanced custody"
+    expectEq (← closeAttempts.get) 1 "registration timeout skipped directory cleanup"
+    match ← managed.terminate with
+    | .error (error@(.pumpDrainTimedOut 20)) =>
+        expect error.cleanupRetryable "runtime close hid retained pump cleanup"
+    | .error error => fail s!"drain retry classification changed: {repr error}"
+    | .ok _ => fail "pending pump reported success"
+    expectEq (← managed.snapshot).phase .registrationClosed "registration retry failed"
+  finally
+    allowDrain.resolve ()
+  match ← tryUntilDrainCompletes managed with
   | .error (.fileSystem "close runtime directory" error) =>
       expectEq error Errno.io "runtime close error changed errno"
   | .error error => fail s!"runtime close error changed: {repr error}"
@@ -1228,7 +1338,7 @@ def testRuntimeDirectoryCloseErrorIsOneShot : IO Unit := do
     "runtime close uncertainty published false completion"
   expect uncertain.uncertain
     "runtime close uncertainty did not freeze supervisor success"
-  expectEq (← events.get).size 4 "runtime close error repeated guard cleanup"
+  expectEq (← events.get).size 6 "runtime close error repeated guard cleanup"
   discard <| client.close
   awaitTask server
   closeIgnoringErrors pair.guard
@@ -1330,8 +1440,13 @@ def testCloseStdinFailureRetainsRetryAuthority (afterDup : Bool := false) : IO U
     match ← launcher.launch spec with
     | .ok managed => pure managed
     | .error error => fail s!"stdin-close child did not launch: {repr error}"
+  let buffered := ByteArray.mk #[0, 255, 9, 10, 65]
+  match ← managed.writeStdin buffered (flush := false) with
+  | .ok () => pure ()
+  | .error error => fail s!"buffered stdin write failed: {repr error}"
   match ← managed.closeStdin with
-  | .error (.process "close stdin" _) => pure ()
+  | .error (error@(.process "close stdin" _)) =>
+      expect error.cleanupRetryable "failed half-close lost retryable classification"
   | .error error => fail s!"stdin close failure changed: {repr error}"
   | .ok () => fail "injected stdin close failure reported success"
   match ← managed.writeStdin (ByteArray.empty.push 1) with
@@ -1359,6 +1474,11 @@ def testCloseStdinFailureRetainsRetryAuthority (afterDup : Bool := false) : IO U
     | .ok completion => pure completion.result
     | .error error => fail s!"stdin-close child cleanup failed: {repr error}"
   expectEq result.exitCode 31 "stdin retry did not deliver EOF to the child"
+  expectBytes (← IO.FS.readBinFile spec.stdoutLog) buffered
+    "stdin half-close lost or duplicated buffered bytes"
+  match ← managed.closeStdin with
+  | .error error => expect (!error.cleanupRetryable) "completed stdin requested another retry"
+  | .ok () => fail "completed child retained stdin authority"
   expectEq (← events.get).size 4 "stdin retry changed guard cleanup"
   discard <| client.close
   awaitTask server
@@ -1400,8 +1520,8 @@ def testStderrOpenFailureCreatesNoProcess : IO Unit := do
 
 def testLocalRootSignalUsesExclusiveWaitCustody : IO Unit := do
   let child ← IO.Process.spawn {
-    cmd := "/bin/sleep"
-    args := #["30"]
+    cmd := (← IO.appPath).toString
+    args := #["--local-wait"]
     stdin := .piped
     stdout := .null
     stderr := .null
@@ -1425,7 +1545,7 @@ def testLocalRootSignalUsesExclusiveWaitCustody : IO Unit := do
   discard <| (RootEffects.signalLocal (some observation) child.pid).interpret invoke
   expectEq (← calls.get) 1 "reaped local authority attempted a reusable-PID signal"
 
-def testRetainedLaunchClosesExactStdinOwner : IO Unit := do
+def testRetainedLaunchClosesExactStdinOwner (ambiguousRegister : Bool := false) : IO Unit := do
   let runtime ← IO.FS.createTempDir
   let pair ← fromSys "socketpair" (← socketPair 0 2_000)
   let client ← Process.Guard.Client.Client.ofDescriptor pair.child
@@ -1433,11 +1553,11 @@ def testRetainedLaunchClosesExactStdinOwner : IO Unit := do
   let stdinCloseAttempts ← IO.mkRef 0
   let runtimeCloseAttempts ← IO.mkRef 0
   let launcher : Launcher := { client }
+  let app ← IO.appPath
   let spec : Spec := {
-    -- `/bin/sh` exits before publishing child-host readiness, deterministically
-    -- crossing spawn while leaving cleanup under the retained launch owner.
+    -- Exercise both failure before readiness and uncertainty after REGISTER.
     environmentPolicy := fixtureEnvironmentPolicy,
-    childHost := "/bin/sh"
+    childHost := if ambiguousRegister then app else "/bin/sh"
     command := #["/bin/sh", "-c", "exit 0"]
     cwd := runtime
     runtimeDirectory := runtime
@@ -1457,15 +1577,22 @@ def testRetainedLaunchClosesExactStdinOwner : IO Unit := do
         else pure (.error Errno.io)
     }
   }
+  let server ← IO.asTask (do
+    if ambiguousRegister then
+      let some line ← readLine pair.guard | fail "expected REGISTER"
+      discard <| parseRegisterPid line
+      send pair.guard "MALFORMED\n") Task.Priority.dedicated
   let owner ←
     match ← launcher.launch spec with
     | .error (.retained _ owner) => pure owner
     | .error error =>
         fail s!"post-spawn launch failure lost retained ownership: {repr error}"
-    | .ok _ => fail "non-child-host shell unexpectedly completed launch"
+    | .ok _ => fail "failed launch unexpectedly returned a handle"
+  awaitTask server
 
   match ← owner.close with
-  | .error (.process "close retained launch child stdin" detail) =>
+  | .error (error@(.process "close retained launch child stdin" detail)) =>
+      expect error.cleanupRetryable "retained launch stdin was classified as terminal"
       expect (!detail.isEmpty)
         "retained launch stdin failure lost errno detail"
   | .error error =>
@@ -1478,6 +1605,18 @@ def testRetainedLaunchClosesExactStdinOwner : IO Unit := do
     "failed stdin settlement replayed runtime-directory cleanup"
 
   allowStdinClose.set true
+  if ambiguousRegister then
+    match ← owner.close with
+    | .error (error@(.process "settle ambiguous guard registration" _)) =>
+        expect (!error.cleanupRetryable) "ambiguous registration invited a blind retry"
+    | .error error => fail s!"lost permanent REGISTER diagnostic: {repr error}"
+    | .ok () => fail "stdin retirement fabricated a registration receipt"
+    expectEq (← stdinCloseAttempts.get) 3 "ambiguous launch lost its exact stdin owner"
+    expectEq (← runtimeCloseAttempts.get) 1 "directory close was retried"
+    discard <| client.close
+    closeIgnoringErrors pair.guard
+    IO.FS.removeDirAll runtime
+    return
   let firstClose ← IO.asTask owner.closeChecked Task.Priority.dedicated
   let secondClose ← IO.asTask owner.closeChecked Task.Priority.dedicated
   let first ← match ← IO.ofExcept (← IO.wait firstClose) with
@@ -1597,13 +1736,15 @@ def runTests : IO Unit := do
   testReadyParserEdges
   testDefinitiveRegisterRejectionKeepsWorkloadGated
   testAwaitWaitsForRegistrationAndPumpCleanup
-  testRealChildKernelArgv
+  if System.Platform.isLinux then testRealChildKernelArgv
   testRealLaunchAndRawPumps
   testTransientNixEnvironmentIsFilteredAtSpawn
   testTerminationReapsRootDuringGroupProof
-  testGroupRevivalRetainsCustodyUntilRootReaped
+  if System.Platform.isLinux then testGroupRevivalRetainsCustodyUntilRootReaped
   testRemainedAliveRetainsRetryAuthority
   testSinkFailureContainsAfterPersisting
+  testFailedReleaseRetiresLocalOwners false
+  testFailedReleaseRetiresLocalOwners true
   testTryAwaitResumesAfterDrainTimeout
   testRuntimeDirectoryCloseErrorIsOneShot
   testPostExitStdinCloseFailureIsRetryable
@@ -1611,6 +1752,7 @@ def runTests : IO Unit := do
   testCloseStdinFailureRetainsRetryAuthority true
   testStderrOpenFailureCreatesNoProcess
   testRetainedLaunchClosesExactStdinOwner
+  testRetainedLaunchClosesExactStdinOwner true
   testLocalRootSignalUsesExclusiveWaitCustody
   testRetainedLaunchRemovesOrphanReadyTemporary
   IO.println "Managed-process tests passed"
@@ -1618,7 +1760,7 @@ def runTests : IO Unit := do
 end Process.Test.Managed
 
 /-- The test binary doubles as both the real child-host and its managed child. -/
-def main (arguments : List String) : IO UInt32 :=
+public def main (arguments : List String) : IO UInt32 :=
   match arguments with
   | "child-host" :: _ =>
       if arguments.contains "--orphan-ready-temporary" then
@@ -1627,6 +1769,7 @@ def main (arguments : List String) : IO UInt32 :=
         ProcessGuard.run arguments
   | ["--managed-child"] => Process.Test.Managed.runManagedChild
   | ["--managed-child-slow"] => Process.Test.Managed.runManagedChild true
+  | ["--local-wait"] => IO.sleep 30_000 *> pure 99
   | ["--managed-child-stdin-eof"] => Process.Test.Managed.runStdinEofChild
   | ["--managed-child-group-revival", parentGroup] =>
       match parentGroup.toNat? with

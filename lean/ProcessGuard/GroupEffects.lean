@@ -9,7 +9,7 @@ public section
 /-!
 The supervisor's executable, pidfd-only SIGNAL and RELEASE decision trees.
 Operations carry the retained entry, not a fresh lookup by numeric process ID.
-The interpretation boundary is one signal-zero probe, one signal, or one close.
+The probe checks leader exit and then exact group absence on the same pidfd.
 Linux's meaning of those native outcomes is separate from these control proofs.
 -/
 

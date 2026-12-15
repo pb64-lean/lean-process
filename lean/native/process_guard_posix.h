@@ -9,6 +9,11 @@
 extern "C" {
 #endif
 
+LEAN_EXPORT uint32_t lean_process_guard_o_nofollow_raw(b_lean_obj_arg unit);
+LEAN_EXPORT uint32_t lean_process_guard_o_directory_raw(b_lean_obj_arg unit);
+LEAN_EXPORT uint32_t lean_process_guard_o_noctty_raw(b_lean_obj_arg unit);
+LEAN_EXPORT uint32_t lean_process_guard_sock_cloexec_raw(b_lean_obj_arg unit);
+
 /* Lean erases IO's world token at an extern call. */
 LEAN_EXPORT lean_obj_res lean_process_guard_program_name_raw(void);
 LEAN_EXPORT lean_obj_res lean_process_guard_strerror_raw(uint32_t error);
@@ -54,8 +59,9 @@ LEAN_EXPORT lean_obj_res lean_process_guard_handle_read_some_raw(
     b_lean_obj_arg handle,
     uint32_t maximum_bytes
 );
-LEAN_EXPORT lean_obj_res lean_process_guard_handle_close_write_raw(
-    b_lean_obj_arg handle
+LEAN_EXPORT lean_obj_res lean_process_guard_handle_dup_raw(
+    b_lean_obj_arg handle,
+    uint32_t replacement
 );
 LEAN_EXPORT lean_obj_res lean_process_guard_write_raw(
     uint32_t descriptor,
@@ -146,6 +152,7 @@ LEAN_EXPORT lean_obj_res lean_process_guard_poll_raw(
     uint32_t timeout_milliseconds
 );
 LEAN_EXPORT lean_obj_res lean_process_guard_waitpid_raw(uint32_t pid, uint32_t options);
+LEAN_EXPORT uint8_t lean_process_guard_wait_status_terminated_raw(uint32_t status);
 
 LEAN_EXPORT lean_obj_res lean_process_guard_cstring_vector_alloc(size_t count);
 LEAN_EXPORT lean_obj_res lean_process_guard_cstring_vector_set(

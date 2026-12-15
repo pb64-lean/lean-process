@@ -241,6 +241,8 @@ private def supervise
       | .ok heartbeat => superviseLoop { state with heartbeat }
 
 private def allTargetsGone (state : SupervisorState) : IO Bool := do
+  -- Neither ESRCH for the original group nor a wait error proves child exit.
+  if state.daemonStatus.isNone then return false
   match ← Posix.pidfdGroupIsAlive state.daemonGroupHandle with
   | .ok true => pure false
   | .error error =>
@@ -330,9 +332,9 @@ private def waitForTargets
   waitForTargetsLoop state timeout deadline
 
 /--
-After the bounded KILL diagnostic threshold, exact custody remains live until
-every pidfd group is definitively absent.  Probe errors are uncertainty, never
-absence; retaining the pidfds and lifetime lock is the fail-closed result.
+After the bounded KILL diagnostic threshold, retain the pidfds and lifetime
+lock until the daemon is reaped, each confirmed leader has exited and each
+group is definitively absent. Wait and probe errors retain custody.
 -/
 private partial def retainTargetsUntilGone
     (state : SupervisorState) : IO SupervisorState := do
@@ -359,15 +361,12 @@ private def terminateTargets
     else
       signalTargets state .kill
       waitForTargets state killTimeoutMs
-  let state ← if ← allTargetsGone state then
-      pure state
-    else
-      bestEffortError
-        "process-guard: targets remain live or uncertain after KILL deadline; retaining exact custody"
-      retainTargetsUntilGone state
-  match ← reapDaemon state with
-  | .ok (_, state) => pure state
-  | .error _ => pure state
+  if ← allTargetsGone state then
+    pure state
+  else
+    bestEffortError
+      "process-guard: targets remain live or uncertain after KILL deadline; retaining exact custody"
+    retainTargetsUntilGone state
 
 private def stopDiagnostic : StopReason → Option String
   | .heartbeatTimeout =>
@@ -589,19 +588,18 @@ private def runOwnedGeneration
                       let stop ← supervise initial
                         (natToUInt64 options.startupHeartbeatTimeoutMs)
                       closeQuietly stop.state.controlFd
-                      match stopDiagnostic stop.reason with
-                      | some diagnostic => bestEffortError diagnostic
-                      | none => pure ()
                       closeTentativeGroups stop.state
                       let state ← terminateTargets
                         stop.state options.termTimeoutMs options.killTimeoutMs
                       closeConfirmedGroups state
                       closeQuietly state.daemonGroupHandle
                       releaseGenerationResources credentialDirectory lifetimeLock
+                      match stopDiagnostic stop.reason with
+                      | some diagnostic => bestEffortError diagnostic
+                      | none => pure ()
                       pure (stopExitCode { stop with state })
 
-/-- Run the long-lived supervisor invocation and return its process exit code. -/
-def runSupervisor (options : SupervisorOptions) : IO UInt32 := do
+private def runSupervisorCore (options : SupervisorOptions) : IO UInt32 := do
   Posix.setPrivateUmask
   match ← Posix.resetChildSignalDisposition with
   | .error error =>
@@ -656,5 +654,34 @@ def runSupervisor (options : SupervisorOptions) : IO UInt32 := do
                   pure (natToUInt32 eofExitCode)
               | .ok lifetimeLock =>
                   runOwnedGeneration options credentialDirectory lifetimeLock
+
+/--
+Bind an independent nonblocking writer before acquiring custody. Only pipes
+and terminals are eligible. Regular files ignore O_NONBLOCK and writes can
+raise SIGXFSZ. Never change the launcher's or daemon's file status flags.
+-/
+private def openDiagnostic (stderr : IO.FS.Stream) : IO (Option Fd) := do
+  let .ok stat ← Posix.statDescriptor 2 | return none
+  if stat.typeBits != Constants.fifoType then
+    unless stat.typeBits == Constants.characterDeviceType && (← stderr.isTty) do return none
+  let flags := Constants.oWronly ||| Constants.oNonblock |||
+    Constants.oCloexec ||| Constants.oNoctty
+  pure (← Native.openRaw "/proc/self/fd/2" flags 0).toOption
+
+/-- Scope droppable diagnostics to the supervisor, including credential teardown. -/
+def runSupervisor (options : SupervisorOptions) : IO UInt32 := do
+  let stderr ← IO.getStderr
+  let writer ← openDiagnostic stderr
+  let write := fun (bytes : ByteArray) => do
+    if let some descriptor := writer then
+      discard <| Native.writeRaw descriptor bytes 0 bytes.size.toUSize
+  let diagnostics := { stderr with
+    write
+    putStr := fun text => write text.toUTF8
+    flush := pure () }
+  try
+    IO.withStderr diagnostics (runSupervisorCore options)
+  finally
+    if let some descriptor := writer then closeQuietly descriptor
 
 end ProcessGuard

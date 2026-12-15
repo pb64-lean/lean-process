@@ -95,6 +95,8 @@ def PidfdNativeStep (names : KernelNames) :
           (∀ occupied, before.pidfds occupied ≠ some lease) ∧
           before.leaseRetired lease = false ∧ after.leaseRetired lease = false ∧
           after.pidfds descriptor = some lease ∧ KernelAdvance [] before after
+  | _, before, .pollExit descriptor, _, after =>
+      KernelAdvance [descriptor] before after
   | _, before, .send descriptor number flags, result, after =>
       match result with
       | .ok () =>
@@ -226,16 +228,22 @@ private theorem observed_probe_absent
     after.rootReaped (names.groupOfLease lease) = true ∧
     after.groupAlive (names.groupOfLease lease) = false := by
   obtain ⟨nativeTrace, execution, observed⟩ := observation
-  rw [PidfdEffects.probe_false_exact _ _ execution] at observed
+  obtain ⟨polled, _, trace⟩ := PidfdEffects.probe_false_exact _ _ execution
+  rw [trace] at observed
   cases observed with
-  | cons native rest =>
-    cases rest
-    simp only [PidfdNativeStep, and_self, ite_true] at native
-    obtain ⟨actual, binding, absent, advance⟩ := native
-    rw [owned] at binding
-    cases Option.some.inj binding
-    exact ⟨(advance.retained _ (by simp)).trans owned,
-      advance.reaped _ reaped, advance.absent _ reaped absent⟩
+  | cons poll rest =>
+    simp only [PidfdNativeStep] at poll
+    have owned := (poll.retained _ (by simp)).trans owned
+    have reaped := poll.reaped _ reaped
+    cases rest with
+    | cons native rest =>
+      cases rest
+      simp only [PidfdNativeStep, and_self, ite_true] at native
+      obtain ⟨actual, binding, absent, advance⟩ := native
+      rw [owned] at binding
+      cases Option.some.inj binding
+      exact ⟨(advance.retained _ (by simp)).trans owned,
+        advance.reaped _ reaped, advance.absent _ reaped absent⟩
 
 /--
 The production RELEASE tree consumes the exact retained pidfd lease and

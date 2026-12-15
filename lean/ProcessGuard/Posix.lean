@@ -12,9 +12,8 @@ public section
 /-!
 # Lean-owned POSIX process-guard policy
 
-`ProcessGuard.Posix.Native` contains only single-operation ABI adapters.  This
-module owns every validation rule, platform value, retry, transaction,
-classification, and cleanup sequence used by the process guard.
+The externs in `ProcessGuard.Posix.Native` each cover one operation. Lean
+owns validation, retries, transactions, classification, and cleanup.
 -/
 
 namespace ProcessGuard.Posix
@@ -190,21 +189,39 @@ open Process.Effect
 
 inductive Operation : Type → Type where
   | open (pid : Pid) : Operation (SysResult Fd)
+  | pollExit (descriptor : Fd) : Operation (SysResult UInt32)
   | send (descriptor : Fd) (signal : Int32) (flags : UInt32) : Operation (SysResult Unit)
   | close (descriptor : Fd) : Operation (SysResult Unit)
 
 def invoke : {α : Type} → Operation α → IO α
   | _, .open pid => Native.pidfdOpenRaw pid Constants.pidfdOpenFlags
+  | _, .pollExit descriptor => Native.pollRaw descriptor (Int32.ofNat Constants.pollIn.toNat) 0
   | _, .send descriptor signal flags => Native.pidfdSendSignalRaw descriptor signal flags
   | _, .close descriptor => Native.closeRaw descriptor
 
+/-- Linux pidfds become readable on exit. A failed poll grants no exit evidence. -/
+def leaderExited (result : SysResult UInt32) : SysResult Bool :=
+  match result with
+  | .error error => .error error
+  | .ok events =>
+      if (events &&& (Constants.pollError ||| Constants.pollInvalid)) != 0 then .error Errno.io
+      else .ok ((events &&& Constants.pollIn) != 0)
+
+/--
+A leader can leave its original group, then recreate it. Observe exit on its
+pidfd first, then probe the original group through the same retained pidfd.
+-/
 def probe (descriptor : Fd) : Program Operation (SysResult Bool) :=
   match validateFd descriptor with
   | .error error => .done (.error error)
-  | .ok () => .call (.send descriptor 0 Constants.pidfdSignalProcessGroup) fun result =>
-      .done (match result with
-        | .ok () => .ok true
-        | .error error => if error == Errno.noSuchProcess then .ok false else .error error)
+  | .ok () => .call (.pollExit descriptor) fun polled =>
+      match leaderExited polled with
+      | .error error => .done (.error error)
+      | .ok false => .done (.ok true)
+      | .ok true => .call (.send descriptor 0 Constants.pidfdSignalProcessGroup) fun result =>
+          .done (match result with
+            | .ok () => .ok true
+            | .error error => if error == Errno.noSuchProcess then .ok false else .error error)
 
 def signalNumber : GroupSignal → Int32
   | .term => Constants.signalTerminate
@@ -215,28 +232,37 @@ def signal (descriptor : Fd) (kind : GroupSignal) : Program Operation (SysResult
   | .error error => .done (.error error)
   | .ok () => .call (.send descriptor (signalNumber kind) Constants.pidfdSignalProcessGroup) .done
 
-/-- Only ESRCH from the exact group-scoped pidfd probe can establish absence. -/
+/-- Absence requires leader exit followed by ESRCH on the exact group. -/
 theorem probe_false_exact (descriptor : Fd) (trace : List (Event Operation))
     (execution : Executes (probe descriptor) trace (.ok false)) :
-    trace = [⟨_, .send descriptor 0 Constants.pidfdSignalProcessGroup,
-      .error Errno.noSuchProcess⟩] := by
+    ∃ polled, leaderExited polled = .ok true ∧
+      trace = [⟨_, .pollExit descriptor, polled⟩,
+        ⟨_, .send descriptor 0 Constants.pidfdSignalProcessGroup, .error Errno.noSuchProcess⟩] := by
   unfold probe at execution
   split at execution
   · cases execution
   · cases execution with
     | call execution =>
-      rename_i tail result
-      cases result with
-      | ok value => cases value; cases execution
-      | error error =>
-        dsimp only at execution
-        split at execution
-        · rename_i absent
-          have same : error = Errno.noSuchProcess := eq_of_beq absent
-          cases same
-          cases execution
-          rfl
-        · cases execution
+      rename_i tail polled
+      dsimp only at execution
+      split at execution
+      · cases execution
+      · cases execution
+      · rename_i exited
+        cases execution with
+        | call execution =>
+          rename_i tail result
+          cases result with
+          | ok value => cases value; cases execution
+          | error error =>
+            dsimp only at execution
+            split at execution
+            · rename_i absent
+              have same : error = Errno.noSuchProcess := eq_of_beq absent
+              cases same
+              cases execution
+              exact ⟨polled, exited, rfl⟩
+            · cases execution
 
 /-- A signal uses the retained descriptor and the process-group flag exactly. -/
 theorem signal_invocation_exact (descriptor actualDescriptor : Fd) (kind : GroupSignal)
@@ -306,7 +332,7 @@ theorem open_success_pinned (group : Pgid) (descriptor : Fd)
 end PidfdEffects
 
 /--
-Probe the process group attached to an exact leader pidfd.  Linux resolves the
+Report live while the leader is still running or its group exists. Linux resolves the
 retained `struct pid` as `PIDTYPE_PGID`; it never performs a numeric PID/PGID
 lookup.  Kernels without `PIDFD_SIGNAL_PROCESS_GROUP` return an error and are
 never given a `kill(2)` fallback.
@@ -402,12 +428,19 @@ def handleReadSome
   if maximumBytes = 0 then pure (.error Errno.invalidArgument)
   else Native.handleReadSomeRaw handle maximumBytes
 
-/--
-Close a process pipe's write endpoint immediately while retaining a valid
-closed Handle object for Lean's eventual runtime finalizer.
--/
+/-- Retire a pipe without flushing pending output to a potentially blocked reader. -/
 def closeWriteHandle (handle : IO.FS.Handle) : IO (SysResult Unit) :=
   Native.handleCloseWriteRaw handle
+
+/-- Explicit half-close flushes first and still retires the endpoint on a write error. -/
+def flushAndCloseWriteHandle (closeHandle : IO.FS.Handle → IO (SysResult Unit))
+    (handle : IO.FS.Handle) : IO (SysResult Unit) := do
+  let flushed ← try
+    handle.flush
+    pure (.ok ())
+  catch error => pure (.error (errnoOfIOError error))
+  let closed ← closeHandle handle
+  pure (flushed *> closed)
 
 namespace WriteEffects
 
@@ -2003,31 +2036,26 @@ private def closeSocketPair (pair : SocketPair) : IO Unit := do
 
 private def configureSocketPair
     (pair : SocketPair) (reserved timeoutMilliseconds : UInt32)
+    (alreadyCloexec : Bool)
     (afterRelocationClose : Fd → Fd → IO (Option Errno)) :
     IO SocketPairConfigurationResult := do
-  match ← setCloseOnExec pair.guard with
-  | .error error => pure (.failed error pair)
-  | .ok () =>
-      match ← setCloseOnExec pair.child with
-      | .error error => pure (.failed error pair)
-      | .ok () =>
-          match ← setSocketTimeout pair.guard timeoutMilliseconds with
-          | .error error => pure (.failed error pair)
-          | .ok () =>
-              match ← setSocketTimeout pair.child timeoutMilliseconds with
-              | .error error => pure (.failed error pair)
-              | .ok () =>
-                  match ← moveAwayFrom pair.guard reserved afterRelocationClose with
-                  | .failed error retained =>
-                      pure (.failed error { guard := retained, child := pair.child })
-                  | .ready guard =>
-                      match ← moveAwayFrom pair.child reserved afterRelocationClose with
-                      | .failed error retained =>
-                          pure (.failed error { guard, child := retained })
-                      | .ready child => pure (.ready { guard, child })
+  unless alreadyCloexec do
+    for descriptor in [pair.guard, pair.child] do
+      if let .error error ← setCloseOnExec descriptor then return .failed error pair
+  for descriptor in [pair.guard, pair.child] do
+    if let .error error ← setSocketTimeout descriptor timeoutMilliseconds then
+      return .failed error pair
+  match ← moveAwayFrom pair.guard reserved afterRelocationClose with
+  | .failed error retained =>
+      pure (.failed error { guard := retained, child := pair.child })
+  | .ready guard =>
+      match ← moveAwayFrom pair.child reserved afterRelocationClose with
+      | .failed error retained => pure (.failed error { guard, child := retained })
+      | .ready child => pure (.ready { guard, child })
 
 private def configureOwnedSocketPair
     (pair : SocketPair) (reserved timeoutMilliseconds : UInt32)
+    (alreadyCloexec : Bool)
     (afterRelocationClose : Fd → Fd → IO (Option Errno)) :
     IO (SysResult SocketPair) := do
   if pair.guard == pair.child || !validCInt pair.guard || !validCInt pair.child ||
@@ -2036,7 +2064,7 @@ private def configureOwnedSocketPair
     closeSocketPair pair
     pure (.error Errno.invalidArgument)
   else
-    match ← configureSocketPair pair reserved timeoutMilliseconds afterRelocationClose with
+    match ← configureSocketPair pair reserved timeoutMilliseconds alreadyCloexec afterRelocationClose with
     | .ready configured => pure (.ok configured)
     | .failed error retained =>
         closeSocketPair retained
@@ -2054,7 +2082,7 @@ def configureOwnedSocketPairForTesting
     (pair : SocketPair) (reserved timeoutMilliseconds : UInt32)
     (afterRelocationClose : Fd → Fd → IO (Option Errno)) :
     IO (SysResult SocketPair) :=
-  configureOwnedSocketPair pair reserved timeoutMilliseconds afterRelocationClose
+  configureOwnedSocketPair pair reserved timeoutMilliseconds false afterRelocationClose
 
 def socketPair (reserved : Fd) (timeoutMilliseconds : UInt32) :
     IO (SysResult SocketPair) := do
@@ -2062,11 +2090,13 @@ def socketPair (reserved : Fd) (timeoutMilliseconds : UInt32) :
       timeoutMilliseconds.toNat > maxTimeoutMs then
     pure (.error Errno.invalidArgument)
   else
-    match ← Native.socketPairRaw Constants.afUnix Constants.sockStream 0 with
+    let socketType := Constants.sockStream ||| Constants.sockCloexec
+    match ← Native.socketPairRaw Constants.afUnix socketType 0 with
     | .error error => pure (.error error)
     | .ok (guard, child) =>
         let pair : SocketPair := { guard, child }
-        configureOwnedSocketPair pair reserved timeoutMilliseconds fun _ _ => pure none
+        configureOwnedSocketPair pair reserved timeoutMilliseconds
+          (Constants.sockCloexec != 0) fun _ _ => pure none
 
 private def validateCStringArray (values : Array String) : Bool :=
   values.all validCString
@@ -2233,6 +2263,10 @@ def pollOne (descriptor : Fd) (timeoutMilliseconds : UInt32) :
           invalid := (observed &&& Constants.pollInvalid) != 0
         })
 
+/--
+Only report a reaped child. Even without WUNTRACED, waitpid may return a
+traced child's stop. Keep waiting through stops and continued notifications.
+-/
 def waitPidNoHang (pid : Pid) : IO (SysResult (Option WaitStatus)) := do
   if pid == 0 || !validCInt pid then
     pure (.error Errno.invalidArgument)
@@ -2241,8 +2275,9 @@ def waitPidNoHang (pid : Pid) : IO (SysResult (Option WaitStatus)) := do
     | .error error => pure (.error error)
     | .ok (returned, status) =>
         if returned == 0 then pure (.ok none)
-        else if returned == pid then pure (.ok (some status))
-        else pure (.error Errno.noChild)
+        else if returned != pid then pure (.error Errno.noChild)
+        else if Native.waitStatusTerminatedRaw status then pure (.ok (some status))
+        else pure (.ok none)
 
 /-- Decode the portable wait-status layout and retain the guard's exit policy. -/
 def waitStatusExitCode (status : WaitStatus) : UInt32 :=

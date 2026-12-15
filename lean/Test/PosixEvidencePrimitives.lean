@@ -11,7 +11,24 @@ its Lean decoding are pinned by observation rather than by construction.
 
 namespace ProcessGuard.Test.PosixEvidencePrimitives
 
-open ProcessGuard.Posix
+open ProcessGuard.Posix Process.Effect
+
+-- A live leader, a poll error or invalid events cannot authorize release.
+-- Even after exit, a separate group-scoped probe is required.
+example : Executes (PidfdEffects.probe 7)
+    [⟨_, .pollExit 7, .ok 0⟩] (.ok true) := .call .done
+
+example : Executes (PidfdEffects.probe 7)
+    [⟨_, .pollExit 7, .error Errno.interrupted⟩] (.error Errno.interrupted) := .call .done
+
+example : Executes (PidfdEffects.probe 7)
+    [⟨_, .pollExit 7, .ok (Constants.pollIn ||| Constants.pollInvalid)⟩] (.error Errno.io) :=
+  .call .done
+
+example : Executes (PidfdEffects.probe 7)
+    [⟨_, .pollExit 7, .ok (Constants.pollIn ||| Constants.pollHangup)⟩,
+     ⟨_, .send 7 0 Constants.pidfdSignalProcessGroup, .error Errno.noSuchProcess⟩] (.ok false) :=
+  .call (.call .done)
 
 private def fail (detail : String) : IO α :=
   throw (IO.userError detail)
@@ -160,7 +177,15 @@ private def testIsWritablePath : IO Unit :=
         "read-only file reported writable"
       IO.setAccessRights file { user := { read := true, write := true } }
 
+private def testWaitStatus : IO Unit := do
+  -- Linux waitpid status words for SIGSTOP, SIGCONT, exit(23) and SIGKILL.
+  expect (!Native.waitStatusTerminatedRaw 0x137f) "stop was reported as exit"
+  expect (!Native.waitStatusTerminatedRaw 0xffff) "continuation was reported as exit"
+  expect (Native.waitStatusTerminatedRaw 0x1700) "normal exit was missed"
+  expect (Native.waitStatusTerminatedRaw 9) "signal termination was missed"
+
 def run : IO Unit := do
+  testWaitStatus
   testSnapshotEvidenceFields
   testDescriptorRelativeSnapshotAgrees
   testReadLinkTargets

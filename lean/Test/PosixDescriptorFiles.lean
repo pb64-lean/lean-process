@@ -98,6 +98,35 @@ private def testLinuxNonblockingConstant : IO Unit :=
   expectEq ProcessGuard.Posix.Constants.oNonblock (0x00000800 : Int32)
     "Linux O_NONBLOCK ABI value changed"
 
+private def testDirectoryAndNoFollowFlags : IO Unit :=
+  withPrivateDirectory fun root _ => do
+    let path := (root / "lock").toString
+    let lock ← fromSys "create lifetime lock" (← acquireLifetimeLock path)
+    closeChecked "close lifetime lock" lock
+    match ← Native.openRaw path (Constants.oDirectory ||| Constants.oCloexec) 0 with
+    | .error _ => pure ()
+    | .ok descriptor =>
+        closeChecked "close unexpected regular file" descriptor
+        fail "O_DIRECTORY allowed a regular file"
+    let link := (root / "lock-link").toString
+    discard <| IO.Process.run { cmd := "/bin/ln", args := #["-s", "lock", link] }
+    match ← acquireLifetimeLock link with
+    | .error _ => pure ()
+    | .ok descriptor =>
+        closeChecked "close unexpected lock" descriptor
+        fail "lifetime lock followed a final symlink"
+
+private def testFlushFailureStillReplacesHandle : IO Unit := do
+  let handle ← IO.FS.Handle.mk "/dev/full" .write
+  handle.write "buffered".toUTF8
+  match ← flushAndCloseWriteHandle closeWriteHandle handle with
+  | .ok () => fail "half-close lost the buffered write error"
+  | .error error => expectEq error Errno.noSpace "wrong flush error"
+  -- The same FILE must now refer to /dev/null, including after a failed flush.
+  handle.write "discard".toUTF8
+  handle.flush
+  discard <| fromSys "retry half-close" (← closeWriteHandle handle)
+
 private def testOpaqueBootstrapName : IO Unit :=
   withPrivateDirectory fun _ directory => do
     let payload := ByteArray.mk #[0, 255, 10, 34]
@@ -455,6 +484,8 @@ private def testModeNeutralDirectoryOpenAt : IO Unit :=
 
 def run : IO Unit := do
   testLinuxNonblockingConstant
+  testDirectoryAndNoFollowFlags
+  testFlushFailureStillReplacesHandle
   testOpaqueBootstrapName
   testBoundedRegularInputAllowsEmpty
   testBoundedRegularInputPathAllowsEmpty

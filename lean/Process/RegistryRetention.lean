@@ -106,12 +106,17 @@ theorem probe_preserves_existing_lease (names : KernelNames) (descriptor held : 
       cases observed with
       | cons step rest =>
         have kept := step.2 held lease (by simp [closedDescriptor]) live
-        rename_i nativeResult middle
-        cases nativeResult with
-        | ok ignored => cases finished; cases rest; exact kept
-        | error error =>
-          dsimp only at finished
-          split at finished <;> cases finished <;> cases rest <;> exact kept
+        dsimp only at finished
+        split at finished
+        · cases finished; cases rest; exact kept
+        · cases finished; cases rest; exact kept
+        · cases finished with
+          | call finished =>
+            cases finished
+            cases rest with
+            | cons sent rest =>
+              cases rest
+              exact sent.2 held lease (by simp [closedDescriptor]) kept
 
 theorem signal_preserves_existing_lease (names : KernelNames) (descriptor held : Fd) (lease : Nat)
     (kind : GroupSignal) (before after : KernelState)

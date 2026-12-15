@@ -114,10 +114,8 @@ private theorem wait_retains (pid : Pid) (before after : world) (result : SysRes
     | error error => cases (io.pure_inv continued).2; exact kept
     | ok waited =>
         dsimp only at continued
-        split at continued
-        · cases (io.pure_inv continued).2; exact kept
-        · split at continued
-          all_goals cases (io.pure_inv continued).2; exact kept
+        repeat' split at continued
+        all_goals cases (io.pure_inv continued).2; exact kept
 
 private theorem lstat_retains (path : String) (before after : world) (result : SysResult StatSnapshot)
     (held : Fd) (lease : Nat) (live : LiveLease (kernel before) held lease)

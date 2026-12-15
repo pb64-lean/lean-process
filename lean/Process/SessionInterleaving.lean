@@ -14,6 +14,8 @@ open Process.Effect ProcessGuard ProcessGuard.Posix Process.SessionDuplex Proces
 /-- The non-channel leaves of the control receiver are individual native calls. -/
 inductive AuxiliaryPrimitive : {α : Type} → IO α → Prop where
   | open (pid : Pid) : AuxiliaryPrimitive (Native.pidfdOpenRaw pid Constants.pidfdOpenFlags)
+  | pollExit (descriptor : Fd) :
+      AuxiliaryPrimitive (Native.pollRaw descriptor (Int32.ofNat Constants.pollIn.toNat) 0)
   | send (descriptor : Fd) (signal : Int32) (flags : UInt32) :
       AuxiliaryPrimitive (Native.pidfdSendSignalRaw descriptor signal flags)
   | close (descriptor : Fd) : AuxiliaryPrimitive (Native.closeRaw descriptor)
@@ -51,6 +53,7 @@ theorem send_only (descriptor : Fd) (response : Response) : Only .server (sendSc
 theorem pidfd_only (side : Side) (operation : PidfdEffects.Operation α) : Only side (pidfdOperation operation) := by
   cases operation with
   | «open» pid => exact .open pid
+  | pollExit descriptor => exact .pollExit descriptor
   | send descriptor signal flags => exact .send descriptor signal flags
   | close descriptor => exact .close descriptor
 

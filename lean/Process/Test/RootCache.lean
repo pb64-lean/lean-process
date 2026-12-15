@@ -1,4 +1,6 @@
-import Process.Managed
+module
+
+import all Process.Managed
 import ProcessGuard.App
 
 namespace Process.Test.RootCache
@@ -37,22 +39,23 @@ private def request (descriptor : Fd) (events : IO.Ref (Array String)) : IO Stri
   pure line
 
 private partial def settle (descriptor pinned : Fd) (events : IO.Ref (Array String))
-    (killed : Bool := false) : IO Unit := do
+    (dropRelease : Bool) (killed : Bool := false) : IO Unit := do
   let line ← request descriptor events
   if line == "SIGNAL 17 KILL" then
     expect (!killed) "containment repeated KILL after sharing root settlement"
     discard <| fromSys "KILL original pidfd group" (← signalPidfdGroup pinned .kill)
     send descriptor "OK\n"
-    settle descriptor pinned events true
+    settle descriptor pinned events dropRelease true
   else
     expect (line == "RELEASE 17") s!"unexpected containment request: {line}"
     expect killed "TERM-ignoring child was released without KILL"
+    if dropRelease then return
     let alive ← fromSys "original pidfd group liveness" (← pidfdGroupIsAlive pinned)
     send descriptor (if alive then "OK 1\n" else "OK 0\n")
-    if alive then settle descriptor pinned events true
+    if alive then settle descriptor pinned events dropRelease true
 
-private def serve (descriptor : Fd) (events : IO.Ref (Array String))
-    (pid : IO.Ref UInt32) (pin : IO.Ref (Option Fd)) : IO Unit := do
+private def confirm (descriptor : Fd) (events : IO.Ref (Array String))
+    (pid : IO.Ref UInt32) (pin : IO.Ref (Option Fd)) : IO Fd := do
   let line ← request descriptor events
   let ["REGISTER", number] := line.splitOn " " | fail s!"expected REGISTER, got {line}"
   let some number := number.toNat? | fail "REGISTER PID is not decimal"
@@ -62,10 +65,15 @@ private def serve (descriptor : Fd) (events : IO.Ref (Array String))
   send descriptor "OK REGISTERED 17\n"
   expect ((← request descriptor events) == "CONFIRM 17") "custody was not confirmed"
   send descriptor "OK\n"
-  expect ((← request descriptor events) == "SIGNAL 17 TERM") "pump containment did not begin with TERM"
+  pure pinned
+
+private def serve (descriptor : Fd) (events : IO.Ref (Array String))
+    (pid : IO.Ref UInt32) (pin : IO.Ref (Option Fd)) (dropRelease : Bool) : IO Unit := do
+  let pinned ← confirm descriptor events pid pin
+  expect ((← request descriptor events) == "SIGNAL 17 TERM") "containment did not begin with TERM"
   discard <| fromSys "TERM original pidfd group" (← signalPidfdGroup pinned .term)
   send descriptor "OK\n"
-  settle descriptor pinned events
+  settle descriptor pinned events dropRelease
 
 private partial def waitTask (label : String) (task : Task (Except IO.Error α))
     (remaining : Nat := 5_000) : IO α := do
@@ -78,7 +86,7 @@ private partial def waitTask (label : String) (task : Task (Except IO.Error α))
 private def waitPromise (promise : IO.Promise Unit) : IO Unit := do
   let some () ← IO.wait promise.result? | fail "synchronization promise was dropped"
 
-private def expectPumpError (result : Except Error Result) : IO Unit :=
+private def expectPumpError (result : Except Error α) : IO Unit :=
   match result with
   | .error (.pump .stdout detail) =>
       expect (detail.contains "sink failed after log write") "pump error lost its persisted-output classification"
@@ -93,7 +101,40 @@ def runChild : IO UInt32 := do
   IO.sleep 30_000
   pure 91
 
-def runTest : IO Unit := do
+private def waitForRootWait (managed : Handle) : IO Unit := do
+  for _ in [:2_000] do
+    if (← managed.rootExitObserved.tryAtomically get).isNone then return
+    IO.sleep 1
+  fail "awaitChecked never acquired the root observation lock"
+
+private def testTerminateAfterDisconnect (managed : Handle) : IO Unit := do
+  -- Only the pump observes the exit. Its RELEASE loses the guard connection.
+  expectPumpError (← waitTask "pump containment" managed.stdoutPump.task)
+  let .live ← managed.operation.atomically get | fail "pump settled the operation"
+  let some root ← managed.rootExitObserved.atomically get | fail "pump did not reap the root"
+  expect (root.exitCode == 137) "pump lost the KILLed root's exit"
+  managed.child.atomically do
+    let terminating ← IO.asTask managed.terminate Task.Priority.dedicated
+    match ← waitTask "termination after disconnected RELEASE" terminating with
+    | .error (error@(.process "close exited child stdin" _)) =>
+        expect error.cleanupRetryable "failed SIGNAL hid pending stdin retirement"
+    | result => fail s!"expected pending stdin after guard loss, got {repr result}"
+  match ← managed.terminate with
+  | .error (.registrar (.guard (.signal .kill) .closed)) => pure ()
+  | result => fail s!"termination lost the post-exit guard error: {repr result}"
+  expect (← managed.child.atomically get).isNone "failed SIGNAL retained child ownership"
+  for fd in [managed.stdoutLog, managed.stderrLog, managed.runtimeDirectory.descriptor] do
+    expect (← statDescriptor fd).toOption.isNone "failed SIGNAL stranded a local descriptor"
+
+private inductive Scenario where
+  | terminateDuringAwait
+  | pumpDuringAwait
+  | terminateAfterDisconnect
+deriving BEq
+
+private def testRootObservation (scenario : Scenario) : IO Unit := do
+  let failSink := scenario != .terminateDuringAwait
+  let dropRelease := scenario == .terminateAfterDisconnect
   let runtime ← IO.FS.createTempDir
   let pair ← fromSys "socketpair" (← socketPair 0 3_000)
   let events ← IO.mkRef #[]
@@ -101,9 +142,10 @@ def runTest : IO Unit := do
   let pin ← IO.mkRef none
   let sinkEntered ← IO.Promise.new
   let releaseSink ← IO.Promise.new
-  let awaitEntered ← IO.Promise.new
   let stdinCloses ← IO.mkRef 0
-  let server ← IO.asTask (serve pair.guard events pid pin) Task.Priority.dedicated
+  let server ← IO.asTask (do
+    try serve pair.guard events pid pin dropRelease
+    finally discard <| close pair.guard) Task.Priority.dedicated
   let client ← Process.Guard.Client.Client.ofDescriptor pair.child
   let app ← IO.appPath
   let spec : Spec := {
@@ -120,7 +162,7 @@ def runTest : IO Unit := do
     stdoutSink := some fun _ => do
       sinkEntered.resolve ()
       waitPromise releaseSink
-      throw (IO.userError "root-cache concurrent sink failure")
+      if failSink then throw (IO.userError "root-cache concurrent sink failure")
     hooks := { closeStdinHandle := fun handle => do
       stdinCloses.modify (· + 1)
       closeWriteHandle handle }
@@ -130,16 +172,36 @@ def runTest : IO Unit := do
       | .ok handle => pure handle
       | .error error => fail s!"TERM-ignoring child launch failed: {repr error}"
     waitPromise sinkEntered
-    let awaiting ← IO.asTask (do
-      awaitEntered.resolve ()
-      managed.await) Task.Priority.dedicated
-    waitPromise awaitEntered
-    IO.sleep 100
-    expect (!(← IO.hasFinished awaiting)) "await completed before the live child was contained"
-    releaseSink.resolve ()
-    expectPumpError (← waitTask "concurrent await and pump containment" awaiting)
+    -- A concurrent stdin writer can hold this mutex until the child is killed.
+    -- Polling must yield immediately without tying up the operation lock.
+    managed.child.atomically do
+      let polling ← IO.asTask managed.tryAwaitChecked Task.Priority.dedicated
+      match ← waitTask "poll during stdin contention" polling with
+      | .ok none => pure ()
+      | .error error => fail s!"poll with busy stdin failed: {repr error}"
+      | .ok (some _) => fail "poll completed a live child"
+    if dropRelease then
+      releaseSink.resolve ()
+      testTerminateAfterDisconnect managed
+    else
+      let awaiting ← IO.asTask managed.awaitChecked Task.Priority.dedicated
+      waitForRootWait managed
+      expect (!(← IO.hasFinished awaiting)) "await completed before the live child was contained"
+      releaseSink.resolve ()
+      if failSink then
+        expectPumpError (← waitTask "concurrent await and pump containment" awaiting)
+        expectPumpError (← managed.awaitChecked)
+      else
+        let terminating ← IO.asTask managed.terminateChecked Task.Priority.dedicated
+        match ← waitTask "termination during blocking await" terminating with
+        | .error error => fail s!"concurrent termination failed: {repr error}"
+        | .ok completion =>
+            expect (completion.result.exitCode == 137) "termination did not reap the KILLed child"
+        match ← waitTask "waiter after termination" awaiting with
+        | .error (.process "await" "managed process was already completed") => pure ()
+        | .error error => fail s!"concurrent await lost cached settlement: {repr error}"
+        | .ok _ => fail "concurrent callers both claimed completion"
     waitTask "guard settlement" server
-    expectPumpError (← managed.await)
     expect ((← stdinCloses.get) == 1) "shared root cleanup closed the child handle more than once"
     let actualPid ← pid.get
     match ← waitPidNoHang actualPid with
@@ -148,9 +210,9 @@ def runTest : IO Unit := do
     let recorded ← events.get
     expect ((recorded.filter (· == "SIGNAL 17 TERM")).size == 1) "TERM was not issued exactly once"
     expect ((recorded.filter (· == "SIGNAL 17 KILL")).size == 1) "KILL was not issued exactly once"
-    expect (recorded.any (· == "RELEASE 17")) "containment never established group absence"
+    expect (recorded.any (· == "RELEASE 17")) "containment never requested RELEASE"
     expect ((← IO.FS.readBinFile spec.stdoutLog) == "term-handler-installed\n".toUTF8)
-      "sink failure lost persisted child output"
+      "concurrent cleanup lost persisted child output"
   finally
     releaseSink.resolve ()
     match ← pin.get with
@@ -159,15 +221,180 @@ def runTest : IO Unit := do
       discard <| signalPidfdGroup pinned .kill
       discard <| close pinned
     discard <| client.close
+    IO.FS.removeDirAll runtime
+
+def runUntilReleased : IO UInt32 := do
+  for _ in [:5_000] do
+    if ← System.FilePath.pathExists "exit" then return 23
+    IO.sleep 1
+  pure 92
+
+private def withNaturalExit (retry : Bool)
+    (test : Handle → IO Unit → IO Unit) : IO Unit := do
+  let runtime ← IO.FS.createTempDir
+  let pair ← fromSys "socketpair" (← socketPair 0 3_000)
+  let events ← IO.mkRef #[]
+  let pid ← IO.mkRef 0
+  let pin ← IO.mkRef none
+  let server ← IO.asTask (do
+    discard <| confirm pair.guard events pid pin
+    for attempt in [:(if retry then 2 else 1)] do
+      expect ((← request pair.guard events) == "SIGNAL 17 KILL") "expected KILL after root exit"
+      send pair.guard "OK\n"
+      expect ((← request pair.guard events) == "RELEASE 17") "missing RELEASE after root exit"
+      if retry && attempt == 0 then
+        IO.sleep 20 -- Exhaust the first KILL budget with custody still live.
+        send pair.guard "OK 1\n"
+      else send pair.guard "OK 0\n") Task.Priority.dedicated
+  let client ← Process.Guard.Client.Client.ofDescriptor pair.child
+  let app ← IO.appPath
+  let spec : Spec := {
+    childHost := app
+    command := #[app.toString, "--exit-on-marker"]
+    cwd := runtime
+    runtimeDirectory := runtime
+    stdoutLog := runtime / "stdout.bin"
+    stderrLog := runtime / "stderr.bin"
+    startupTimeoutMs := 2_000
+    killTimeoutMs := 10
+    drainTimeoutMs := 1_000
+  }
+  try
+    let managed ← match ← ({ client } : Launcher).launch spec with
+      | .ok handle => pure handle
+      | .error error => fail s!"natural-exit launch failed: {repr error}"
+    let publish : IO Unit := do
+      IO.FS.writeFile (runtime / "exit") ""
+      match ← managed.waitRoot with
+      | .error error => fail s!"natural root wait failed: {repr error}"
+      | .ok root => expect (root.exitCode == 23) "unexpected natural exit"
+    try test managed publish
+    catch error =>
+      if let some pinned ← pin.get then discard <| signalPidfdGroup pinned .kill
+      discard <| managed.waitRoot
+      throw error
+    waitTask "natural-exit guard settlement" server
+  finally
+    if let some pinned ← pin.get then discard <| close pinned
+    discard <| client.close
     discard <| close pair.guard
     IO.FS.removeDirAll runtime
-  IO.println "Shared root-cache concurrency test passed"
+
+private def fillPipe (writer : Fd) : IO Unit := do
+  let bytes := ByteArray.mk (Array.replicate 4096 65)
+  repeat
+    match ← Native.writeRaw writer bytes 0 4096 with
+    | .ok n => expect (n > 0) "no progress filling stdin"
+    | .error error =>
+      if error == Errno.tryAgain then break
+      if error != Errno.interrupted then fail s!"fill stdin: {strerror error}"
+  match ← Native.writeRaw writer bytes 0 1 with
+  | .error error => expect (error == Errno.tryAgain) "stdin failed before becoming full"
+  | .ok _ => fail "stdin still had room for buffered data"
+
+private def withFullStdin (retry : Bool) (test : Handle → Fd → IO Unit) :
+    IO Unit := withNaturalExit retry fun managed publish => do
+  -- Keep a reader alive exactly as a descendant inheriting fd 0 would.
+  let path := s!"/proc/{managed.registration.processGroup.value}/fd/0"
+  let flags := Constants.oCloexec ||| Constants.oNonblock
+  let reader ← fromSys "retain stdin reader" (← Native.openRaw path (flags ||| Constants.oRdonly) 0)
+  try
+    match ← managed.writeStdin "x".toUTF8 (flush := false) with
+    | .error error => fail s!"could not buffer stdin: {repr error}"
+    | .ok () => pure ()
+    publish
+    match ← read reader 1 with
+    | .error error => expect (error == Errno.tryAgain) "could not verify buffered stdin"
+    | .ok _ => fail "stdin byte did not remain buffered"
+    -- An independent open keeps the managed writer blocking. The gate byte
+    -- has been consumed and the reaped root can no longer drain the pipe.
+    let writer ← fromSys "open stdin writer"
+      (← Native.openRaw s!"/proc/self/fd/{reader}" (flags ||| Constants.oWronly) 0)
+    try fillPipe writer finally discard <| close writer
+    test managed reader
+  finally
+    -- Even on timeout let a blocked writer or flush complete.
+    discard <| read reader 1_048_576
+    discard <| close reader
+
+private def testFullStdin : IO Unit :=
+  withFullStdin true fun managed reader => do
+    let awaiting ← IO.asTask managed.awaitChecked Task.Priority.dedicated
+    match ← waitTask "post-exit cleanup with full stdin" awaiting with
+    | .error (.registrar (.remainedAlive _)) => pure ()
+    | .error error => fail s!"lost retryable custody: {repr error}"
+    | .ok _ => fail "live group reported success"
+    let retry ← IO.asTask managed.terminateChecked Task.Priority.dedicated
+    match ← waitTask "termination retry with full stdin" retry with
+    | .error error => fail s!"full stdin prevented cleanup: {repr error}"
+    | .ok completion => expect (completion.result.exitCode == 23) "retry lost root observation"
+    repeat
+      let bytes ← fromSys "drain stdin to EOF" (← read reader 4096)
+      if bytes.isEmpty then break
+      expect (bytes.data.all (· == 65)) "cleanup flushed the buffered byte"
+
+private def testBlockedWriter (poll : Bool) : IO Unit :=
+  withFullStdin false fun managed reader => do
+    let writer ← IO.asTask (managed.writeStdin "y".toUTF8) Task.Priority.dedicated
+    for _ in [:2_000] do
+      if (← managed.child.tryAtomically get).isNone then break
+      IO.sleep 1
+    expect (← managed.child.tryAtomically get).isNone "writer did not acquire the stdin mutex"
+    let settle : IO (Except Error (Option Result)) := do
+      if poll then managed.tryAwait else pure ((← managed.await).map some)
+    let awaiting ← IO.asTask settle Task.Priority.dedicated
+    match ← waitTask "post-exit cleanup with blocked writer" awaiting with
+    | .error (error@(.process "close exited child stdin" "stdin is busy")) =>
+        expect error.cleanupRetryable "blocked writer lost stdin retry ownership"
+    | .error error => fail s!"blocked writer prevented cleanup: {repr error}"
+    | .ok none => fail "poll ignored the cached root exit"
+    | .ok (some _) => fail "cleanup completed with a blocked writer"
+    -- Simulate a descendant that holds the pipe open until KILL and RELEASE.
+    expect (← managed.snapshot).guardCustodyReleased "blocked writer prevented KILL and RELEASE"
+    expect (!(← IO.hasFinished writer)) "stdin writer finished before guard settlement"
+    discard <| fromSys "unblock stdin writer" (← read reader 1_048_576)
+    match ← waitTask "blocked stdin writer" writer with
+    | .error error => fail s!"stdin writer failed: {repr error}"
+    | .ok () => pure ()
+    let retry ← IO.asTask settle Task.Priority.dedicated
+    match ← waitTask "post-exit retry after unblocking stdin" retry with
+    | .error error => fail s!"stdin retry failed: {repr error}"
+    | .ok none => fail "retry ignored the cached root exit"
+    | .ok (some result) => expect (result.exitCode == 23) "cleanup lost the cached root exit"
+
+private def testInterruptedWaiter : IO Unit := withNaturalExit true fun managed publish => do
+  publish
+  let .live ← managed.operation.atomically get | fail "root publication settled the operation"
+  -- The failed waiter reports its error after a second waiter published.
+  let interrupted := Error.process "wait for retained launch child" "interrupted"
+  expect (← managed.noteWaitFailure interrupted).cleanupRetryable
+    "a superseded wait error hid the published root"
+  expect (!(← managed.snapshot).uncertain) "a superseded wait error froze cleanup"
+  match ← managed.await with
+  | .error (.registrar (.remainedAlive _)) => pure ()
+  | result => fail s!"expected retained custody, got {repr result}"
+  expect (← managed.noteWaitFailure interrupted).cleanupRetryable
+    "a superseded wait error hid retained cleanup"
+  match ← managed.awaitChecked with
+  | .error error => fail s!"cleanup after a superseded wait error failed: {repr error}"
+  | .ok completion => expect (completion.result.exitCode == 23) "published exit was lost"
+
+def runTest : IO Unit := do
+  testRootObservation .terminateDuringAwait
+  testRootObservation .pumpDuringAwait
+  testRootObservation .terminateAfterDisconnect
+  testFullStdin
+  testBlockedWriter false
+  testBlockedWriter true
+  testInterruptedWaiter
+  IO.println "Shared root-cache concurrency tests passed"
 
 end Process.Test.RootCache
 
-def main (arguments : List String) : IO UInt32 :=
+public def main (arguments : List String) : IO UInt32 :=
   match arguments with
   | "child-host" :: _ => ProcessGuard.run arguments
   | ["--ignore-term"] => Process.Test.RootCache.runChild
+  | ["--exit-on-marker"] => Process.Test.RootCache.runUntilReleased
   | [] => Process.Test.RootCache.runTest *> pure 0
   | _ => pure 2

@@ -139,7 +139,13 @@ private def waitStep (poll : UInt32) (deadline : Nat) :
     Program Operation (Sum (Except Error Bool) Unit) :=
   .call .clock fun now =>
     if now ≥ deadline then .done (.inl (.ok false))
-    else .call (.sleep poll) fun () => .done (.inr ())
+    else
+      -- Round up to the clock granularity of IO.sleep. A late wakeup must
+      -- end this phase before starting another RELEASE exchange.
+      let remainingMs := (deadline - now + 999_999) / 1_000_000
+      .call (.sleep (UInt32.ofNat (min poll.toNat remainingMs))) fun () =>
+        .call .clock fun woke =>
+          if woke ≥ deadline then .done (.inl (.ok false)) else .done (.inr ())
 
 private theorem waitStep_not_released (poll : UInt32) (deadline : Nat)
     (trace : List (Event Operation)) :
@@ -151,7 +157,11 @@ private theorem waitStep_not_released (poll : UInt32) (deadline : Nat)
     split at execution
     · cases execution
     · cases execution with
-      | call execution => cases execution
+      | call execution =>
+        cases execution with
+        | call execution =>
+          dsimp only at execution
+          split at execution <;> cases execution
 
 def step (token : RegistrationToken) (poll : UInt32) (deadline : Nat) (_ : Unit) :
     Program Operation (Sum (Except Error Bool) Unit) :=
@@ -181,8 +191,12 @@ private theorem waitStep_no_release (token : RegistrationToken) (poll : UInt32) 
     dsimp only
     split
     · trivial
-    · refine ⟨?_, fun _ => trivial⟩
-      intro impossible; cases impossible
+    · refine ⟨?_, fun _ => ⟨?_, ?_⟩⟩
+      · intro impossible; cases impossible
+      · intro impossible; cases impossible
+      · intro woke
+        dsimp only
+        split <;> trivial
 
 /-- Even a failed or blocking RELEASE invocation requires positive retirement permission. -/
 theorem release_invocation_permitted (token : RegistrationToken) (poll : UInt32)

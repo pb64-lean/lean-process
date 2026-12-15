@@ -28,7 +28,10 @@ private theorem wait_step_frames (io : MonadSemantics IO ResourceState) (partial
   dsimp only
   split
   · trivial
-  · exact ⟨clocks.sleep poll, fun _ => trivial⟩
+  · refine ⟨clocks.sleep _, fun _ => ⟨clocks.clock, ?_⟩⟩
+    intro woke
+    dsimp only
+    split <;> trivial
 
 theorem await_checked_prefix_frame (io : MonadSemantics IO ResourceState) (partialIO : PrefixSemantics IO io)
     (owned : List Fd) (wire : WirePrefixResources.Control io partialIO owned)
