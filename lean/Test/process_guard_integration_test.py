@@ -659,11 +659,13 @@ class ProcessGuardTest(unittest.TestCase):
         mode: str,
         *,
         command: list[str] | None = None,
+        cwd: Path | None = None,
         control_fd: int = 3,
         environment: dict[str, str] | None = None,
         startup_heartbeat_timeout_ms: int = 70000,
         heartbeat_timeout_ms: int = 30000,
         credential_mode: int = 0o700,
+        lifetime_lock: Path | None = None,
         linked_bootstrap: bool = False,
         nofile_limit: tuple[int, int] | None = None,
         fsize_limit: int | None = None,
@@ -674,7 +676,8 @@ class ProcessGuardTest(unittest.TestCase):
         kill_timeout_ms: int = 1500,
         stderr: int = subprocess.PIPE,
     ) -> subprocess.Popen:
-        lifetime_lock = self.directory / "lifetime.lock"
+        if lifetime_lock is None:
+            lifetime_lock = self.directory / "lifetime.lock"
         retire_request = self.directory / "retire.request"
         operation_leases = self.directory / "operation-leases"
         operation_leases.mkdir(mode=0o700, exist_ok=True)
@@ -731,6 +734,7 @@ class ProcessGuardTest(unittest.TestCase):
                     "--",
                     *daemon_command,
                 ],
+                cwd=cwd,
                 env=environment,
                 stdin=bootstrap_source,
                 stdout=subprocess.PIPE,
@@ -863,6 +867,59 @@ class ProcessGuardTest(unittest.TestCase):
 
         self.assertIn("could not bind private credential directory", stderr)
         self.assertFalse((self.directory / "starts").exists())
+
+    def test_rejects_lifetime_lock_inside_credentials_before_generation_effects(self) -> None:
+        credentials = self.directory / "credentials"
+        credentials.mkdir(mode=0o700)
+        lock = credentials / "lifetime.lock"
+        alias = self.directory / "alias"
+        alias.symlink_to(credentials, target_is_directory=True)
+        for candidate, status in (
+            (lock, 2),
+            (Path(os.path.relpath(lock)), EOF_EXIT),
+            (self.directory / "operation-leases" / ".." / "credentials" / lock.name, EOF_EXIT),
+            (alias / lock.name, EOF_EXIT),
+        ):
+            with self.subTest(path=candidate):
+                process = self.launch("count-once", lifetime_lock=candidate)
+                _, stderr = self.assert_exit(process, status)
+                self.assertIn("lifetime-lock" if status == 2 else "lifetime lock", stderr)
+                self.assertEqual([], list(credentials.iterdir()))
+                self.assertFalse((self.directory / "starts").exists())
+
+    def test_rejects_relative_locks_from_inside_credentials(self) -> None:
+        nested = self.directory / "credentials" / "nested"
+        nested.mkdir(mode=0o700, parents=True)
+        for candidate in (Path("lock"), Path("../lock")):
+            with self.subTest(path=candidate):
+                process = self.launch("count-once", cwd=nested, lifetime_lock=candidate)
+                _, stderr = self.assert_exit(process, EOF_EXIT)
+                self.assertIn("could not acquire lifetime lock", stderr)
+                self.assertFalse((nested / candidate).exists())
+                self.assertFalse((self.directory / "starts").exists())
+
+    def test_rejects_lock_hardlinked_to_a_credential(self) -> None:
+        credentials = self.directory / "credentials"
+        credentials.mkdir(mode=0o700)
+        secret = credentials / "secret"
+        secret.write_bytes(b"untouched")
+        lock = self.directory / "lifetime.lock"
+        os.link(secret, lock)
+        process = self.launch("count-once", lifetime_lock=lock)
+        _, stderr = self.assert_exit(process, EOF_EXIT)
+        self.assertIn("could not acquire lifetime lock", stderr)
+        self.assertFalse((self.directory / "starts").exists())
+        self.assertTrue(lock.samefile(secret))
+        self.assertEqual(b"untouched", secret.read_bytes())
+
+    def test_relative_lifetime_lock_outside_credentials_is_preserved(self) -> None:
+        lock = self.directory / "credentials.lock"
+        lock.touch(mode=0o600)
+        with lock.open("r+") as original:
+            process = self.launch("count-once", lifetime_lock=Path(os.path.relpath(lock)))
+            self.assert_exit(process, 17)
+            self.assertTrue(os.path.samestat(os.fstat(original.fileno()), lock.stat()))
+            self.assertEqual([], list((self.directory / "credentials").iterdir()))
 
     def test_bootstrap_is_not_materialized_without_lifetime_ownership(self) -> None:
         lifetime_path = self.directory / "lifetime.lock"

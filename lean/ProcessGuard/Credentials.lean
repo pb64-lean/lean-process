@@ -121,12 +121,31 @@ def materializeBootstrap
               let result ← populateBootstrap source output observedSize
               finishBootstrapOutput credentialDirectory output name result
 
+private def removeCredential
+    (directory : Posix.Fd) (name : ByteArray) (lock : Option Posix.FileIdentity) :
+    IO (Posix.SysResult Unit) := do
+  if let some protectedIdentity := lock then
+    match ← Posix.statEntryAtBytesNoFollow directory name with
+    | .error error => return .error error
+    | .ok stat => if stat.identity == protectedIdentity then return .ok ()
+  Posix.unlinkAtBytes directory name
+
 /--
-Remove at most the first 4096 flat entries from the bound credential-directory
-inode. `unlinkat` removes a symlink itself and cannot follow its target.
+Inspect at most the first 4096 flat entries from the bound credential-directory
+inode. Preserve the held lock even if it has acquired a name in this directory.
+`unlinkat` removes a symlink itself and cannot follow its target.
 Diagnostics are bounded and best effort so teardown remains bounded too.
 -/
-def clearRuntimeCredentials (credentialDirectory : Posix.Fd) : IO Unit := do
+def clearRuntimeCredentials
+    (credentialDirectory : Posix.Fd) (lifetimeLock : Option Posix.Fd) : IO Unit := do
+  let mut lock := none
+  if let some descriptor := lifetimeLock then
+    match ← Posix.descriptorIdentity descriptor with
+    | .ok identity => lock := some identity
+    | .error error =>
+        bestEffortError
+          s!"process-guard: could not identify lifetime lock during cleanup: {Posix.strerror error}"
+        return
   match ← Posix.listDirectoryNames credentialDirectory
       (UInt32.ofNat maxCredentialCleanupEntries) with
   | .error error =>
@@ -137,7 +156,7 @@ def clearRuntimeCredentials (credentialDirectory : Posix.Fd) : IO Unit := do
       let mut cleanupErrors := 0
       let mut removalErrorsLogged := 0
       for name in boundedNames do
-        match ← Posix.unlinkAtBytes credentialDirectory name with
+        match ← removeCredential credentialDirectory name lock with
         | .ok () => pure ()
         | .error error =>
             unless error == Posix.Errno.notFound do
@@ -176,7 +195,7 @@ lock. Every operation, including diagnostic output, is best effort.
 -/
 def releaseGenerationResources
     (credentialDirectory : Posix.Fd) (lifetimeLock : Option Posix.Fd) : IO Unit := do
-  clearRuntimeCredentials credentialDirectory
+  clearRuntimeCredentials credentialDirectory lifetimeLock
   bestEffortClose credentialDirectory fun error =>
     s!"process-guard: could not close private credential directory: {Posix.strerror error}"
   match lifetimeLock with

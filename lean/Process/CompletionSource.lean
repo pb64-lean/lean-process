@@ -1093,14 +1093,14 @@ theorem finish_publish_success (semantics : MonadSemantics IO world)
     rw [state, storedState]
     exact ⟨actualFinish, rfl⟩
 
-/-- The locked settlement rechecks the exact root observed before acquiring the lock. -/
-theorem await_body_root_provenance (semantics : MonadSemantics IO world)
+/-- Extract the actual execution of the finish action and its exact entry state. -/
+theorem await_body_finish_source (semantics : MonadSemantics IO world)
     (memory : Memory.Boundary OperationState world semantics)
     (handle : Handle) (root : RootEffects.Observation) (before after : world × OperationState) (completion : Completion)
     (execution : handle.ExecutesAwaitBody memory.atomic root before (.ok completion) after) :
     ∃ retained finishBefore,
-      handle.Finishes semantics root retained finishBefore completion after.1 ∧
-      after.2 = .terminal (.ok completion) ∧
+      handle.FinishesAndPublishes memory.atomic root retained
+        (finishBefore, .exited root retained) (.ok completion) after ∧
       (before.2 = .exited root retained ∨
         (before.2 = .live ∧ retained = none ∧
           handle.ReadsCachedRoot semantics before.1 root finishBefore)) := by
@@ -1115,9 +1115,9 @@ theorem await_body_root_provenance (semantics : MonadSemantics IO world)
     split at continued
     · rename_i matched
       subst actual
-      obtain ⟨finished, published⟩ := finish_publish_success semantics memory handle root retained
-        before after completion continued
-      exact ⟨retained, before.1, finished, published, .inl same.symm⟩
+      refine ⟨retained, before.1, ?_, .inl same.symm⟩
+      rw [same]
+      exact continued
     · cases (memory.atomic.pure_inv continued).1
   | live =>
     obtain ⟨cachedAt, cached, cacheExecution, continued⟩ := memory.atomic.bind_inv continued
@@ -1134,12 +1134,26 @@ theorem await_body_root_provenance (semantics : MonadSemantics IO world)
         obtain ⟨publishedAt, published, stored, continued⟩ := memory.atomic.bind_inv continued
         cases published
         have stored := memory.set_inv stored
-        obtain ⟨finished, terminal⟩ := finish_publish_success semantics memory handle root none
-          publishedAt after completion continued
-        refine ⟨none, publishedAt.1, finished, terminal, .inr
-          ⟨same.symm, rfl, ?_⟩⟩
-        simpa only [stored, Handle.ReadsCachedRoot] using cachedRoot
+        rw [stored] at continued
+        exact ⟨none, cachedAt.1, continued, .inr ⟨same.symm, rfl, cachedRoot⟩⟩
       · cases (memory.atomic.pure_inv continued).1
+
+/-- The locked settlement rechecks the exact root observed before acquiring the lock. -/
+theorem await_body_root_provenance (semantics : MonadSemantics IO world)
+    (memory : Memory.Boundary OperationState world semantics)
+    (handle : Handle) (root : RootEffects.Observation) (before after : world × OperationState) (completion : Completion)
+    (execution : handle.ExecutesAwaitBody memory.atomic root before (.ok completion) after) :
+    ∃ retained finishBefore,
+      handle.Finishes semantics root retained finishBefore completion after.1 ∧
+      after.2 = .terminal (.ok completion) ∧
+      (before.2 = .exited root retained ∨
+        (before.2 = .live ∧ retained = none ∧
+          handle.ReadsCachedRoot semantics before.1 root finishBefore)) := by
+  obtain ⟨retained, entered, ran, source⟩ := await_body_finish_source semantics memory handle root
+    before after completion execution
+  obtain ⟨finished, published⟩ := finish_publish_success semantics memory handle root retained
+    (entered, .exited root retained) after completion ran
+  exact ⟨retained, entered, finished, published, source⟩
 
 theorem await_checked_has_locked_execution (semantics : MonadSemantics IO world)
     (memory : Memory.Boundary OperationState world semantics)
@@ -1466,6 +1480,28 @@ theorem retained_target_inactivation_frame (io : MonadSemantics IO ResourceState
   obtain ⟨memory, frames⟩ := control
   exact cell_set_frame io memory frames _ _ before after execution
 
+/-- A successful post-exit retirement acquired the stdin mutex and ran
+the child release while holding it. A busy writer yields no receipt. -/
+private theorem managed_child_release_locked
+    (io : MonadSemantics IO ResourceState)
+    (atomic : MonadSemantics (Std.AtomicT (Option StdinEffects.ChildState) IO) ChildRetirement.State)
+    (locking : ChildRetirement.LockBoundary io atomic) (handle : Handle)
+    (before after : ResourceState) (result : StdinEffects.Release)
+    (execution : handle.ReleasesChild io before (.ok result) after) :
+    ∃ first last, ResourceAdvance [] before first ∧ ResourceAdvance [] last after ∧
+      io.execute (StdinEffects.releaseChecked handle.child handle.childRelease
+        handle.closeStdinHandle "close exited child stdin") first (.ok result) last := by
+  obtain ⟨middle, outcome, locked, returned⟩ := io.bind_inv execution
+  obtain ⟨same, unchanged⟩ := io.pure_inv returned
+  cases unchanged
+  cases outcome with
+  | none => cases same
+  | some actual =>
+    change Except.ok result = actual at same
+    subst actual
+    obtain ⟨first, last, _, _, entered, left, _, _, lifted⟩ := locking.input.try_lock_inv locked
+    exact ⟨first, last, locking.inputEnter entered, locking.inputLeave left, (locking.input.lift_inv lifted).2⟩
+
 theorem managed_child_release_refines
     (names : ResourceNames) (io : MonadSemantics IO ResourceState)
     (childIO : MonadSemantics IO ChildRetirement.State)
@@ -1478,10 +1514,12 @@ theorem managed_child_release_refines
         children released closeHandle))
     (before after : ResourceState) (result : StdinEffects.Release)
     (execution : handle.ReleasesChild io before (.ok result) after) :
-    result.1 = pid ∧ after.retired lease = true :=
-  ChildRetirement.release_mutex_io_refines names io childIO atomic locking catching _ _ _ control.native
-    pid identity lease _ before after result (fun first _ owned => control.owned first owned)
-    (fun last left => control.unlock last after left) execution
+    result.1 = pid ∧ after.retired lease = true := by
+  obtain ⟨first, last, _, left, ran⟩ := managed_child_release_locked io atomic locking handle before after result execution
+  obtain ⟨same, retired⟩ := ChildRetirement.release_mutex_io_refines names io childIO atomic locking catching _ _ _ control.native
+    pid identity lease _ first last result (fun state _ owned => control.owned state owned)
+    (fun final done => control.unlock final last done) ran
+  exact ⟨same, left.retired lease retired⟩
 
 theorem managed_child_release_frame
     (names : ResourceNames) (io : MonadSemantics IO ResourceState)
@@ -1494,9 +1532,11 @@ theorem managed_child_release_frame
       ChildRetirement.ControlInvariant names io childIO atomic locking pid identity lease
         children released closeHandle))
     (before after : ResourceState) (result : StdinEffects.Release)
-    (execution : handle.ReleasesChild io before (.ok result) after) : ResourceAdvance [] before after :=
-  ChildRetirement.release_mutex_io_frame names io childIO atomic locking catching _ _ _ pid identity lease
-    control _ before after result execution
+    (execution : handle.ReleasesChild io before (.ok result) after) : ResourceAdvance [] before after := by
+  obtain ⟨first, last, entered, left, ran⟩ := managed_child_release_locked io atomic locking handle before after result execution
+  have frame := ChildRetirement.release_mutex_io_frame names io childIO atomic locking catching _ _ _ pid identity lease
+    control _ first last result ran
+  exact ResourceAdvance.trans [] before first after entered (ResourceAdvance.trans [] first last after frame left)
 
 theorem retained_child_release_refines
     (names : ResourceNames) (io : MonadSemantics IO ResourceState)

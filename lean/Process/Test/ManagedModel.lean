@@ -67,6 +67,13 @@ example :
       transition.state.phase = .released ∧ transition.state.uncertain = true := by
   native_decide
 
+example :
+    let interrupted := step released (waitFailure true)
+    interrupted.decision = .retryWait ∧ interrupted.state.uncertain = false ∧
+      (step interrupted.state .rootExitObserved).state.phase = .rootExited ∧
+      (step released (waitFailure false)).state.uncertain = true := by
+  decide
+
 end Process.Test.ManagedModel
 
 def main : IO Unit := pure ()

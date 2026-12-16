@@ -116,6 +116,27 @@ private def testDirectoryAndNoFollowFlags : IO Unit :=
         closeChecked "close unexpected lock" descriptor
         fail "lifetime lock followed a final symlink"
 
+private def testCredentialCleanupPreservesHeldLock : IO Unit :=
+  withPrivateDirectory fun root directory => do
+    -- Exercise the cleanup used by a poisoned generation with a live lock
+    -- inode present among the entries, independently of startup validation.
+    let path := (root / "lifetime.lock").toString
+    let lock ← fromSys "hold lifetime lock" (← acquireLifetimeLock path)
+    try
+      let identity ← fromSys "identify held lock" (← descriptorIdentity lock)
+      IO.FS.writeFile (root / "secret") "present"
+      clearRuntimeCredentials directory (some lock)
+      expect (!(← (root / "secret").pathExists)) "credential cleanup retained a secret"
+      expect (← fromSys "identify retained lock" (← regularFilePathMatchesIdentity path identity))
+        "credential cleanup removed the held lock inode"
+      match ← acquireLifetimeLock path with
+      | .error error => expectEq error Errno.wouldBlock "unexpected lock contention error"
+      | .ok successor =>
+          closeChecked "close unexpected successor" successor
+          fail "a successor acquired the lock during generation retention"
+    finally
+      closeChecked "release held lock" lock
+
 private def testFlushFailureStillReplacesHandle : IO Unit := do
   let handle ← IO.FS.Handle.mk "/dev/full" .write
   handle.write "buffered".toUTF8
@@ -485,6 +506,7 @@ private def testModeNeutralDirectoryOpenAt : IO Unit :=
 def run : IO Unit := do
   testLinuxNonblockingConstant
   testDirectoryAndNoFollowFlags
+  testCredentialCleanupPreservesHeldLock
   testFlushFailureStillReplacesHandle
   testOpaqueBootstrapName
   testBoundedRegularInputAllowsEmpty

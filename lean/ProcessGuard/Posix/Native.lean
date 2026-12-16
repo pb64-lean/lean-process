@@ -10,8 +10,8 @@ public section
 
 Every extern here is deliberately one operation wide.  Callers in Lean
 own constants, validation, retries, sequencing, classification, and cleanup.
-The opaque handles are private implementation tokens and must be paired with
-their corresponding destroy/free operations.
+External objects serialize access with close and reject use after close. Their
+finalizers provide a fallback when explicit cleanup is skipped.
 -/
 
 namespace ProcessGuard.Posix.Native
@@ -85,6 +85,7 @@ opaque handleReadSomeRaw
 private opaque handleDupRaw
     (handle : @& IO.FS.Handle) (replacement : Fd) : IO (SysResult Fd)
 
+/-- An invalid byte range returns `EINVAL` before the syscall. -/
 @[extern "lean_process_guard_write_raw"]
 opaque writeRaw
     (descriptor : Fd) (bytes : @& ByteArray) (offset count : USize) :
@@ -214,18 +215,19 @@ def linkAtRaw
     newDirectory (newName.toUTF8.push 0) flags
 
 @[extern "lean_process_guard_fdopendir_raw"]
-opaque fdopendirRaw (descriptor : Fd) : IO (SysResult NativeHandle)
+opaque fdopendirRaw (descriptor : Fd) : IO (SysResult DirectoryStream)
 
 @[extern "lean_process_guard_readdir_raw"]
-opaque readdirRaw (directory : NativeHandle) : IO (SysResult (Option ByteArray))
+opaque readdirRaw (directory : @& DirectoryStream) : IO (SysResult (Option ByteArray))
 
 @[extern "lean_process_guard_closedir_raw"]
-opaque closedirRaw (directory : NativeHandle) : IO (SysResult Unit)
+opaque closedirRaw (directory : @& DirectoryStream) : IO (SysResult Unit)
 
 @[extern "lean_process_guard_socketpair_raw"]
 opaque socketPairRaw
     (domain type protocol : Int32) : IO (SysResult (Fd × Fd))
 
+/-- Integer commands only: F_GETFD, F_SETFD, F_DUPFD_CLOEXEC. -/
 @[extern "lean_process_guard_fcntl_raw"]
 private opaque fcntlRaw
     (descriptor : Fd) (command argument : Int32) : IO (SysResult Int32)
@@ -271,71 +273,59 @@ opaque waitpidRaw (pid options : Int32) : IO (SysResult (Pid × WaitStatus))
 @[extern "lean_process_guard_wait_status_terminated_raw"]
 opaque waitStatusTerminatedRaw (status : WaitStatus) : Bool
 
-@[extern "lean_process_guard_cstring_vector_alloc"]
-opaque cstringVectorAlloc (count : USize) : IO (SysResult NativeHandle)
-
-@[extern "lean_process_guard_cstring_vector_set"]
-opaque cstringVectorSet
-    (vector : NativeHandle) (index : USize) (value : @& String) : IO Unit
-
-@[extern "lean_process_guard_native_free"]
-private opaque nativeFree (handle : NativeHandle) : IO Unit
-
-def cstringVectorFree (vector : NativeHandle) : IO Unit := nativeFree vector
-
 @[extern "lean_process_guard_spawn_file_actions_init"]
-opaque spawnFileActionsInit : IO (SysResult NativeHandle)
+opaque spawnFileActionsInit : IO (SysResult SpawnFileActions)
 
 @[extern "lean_process_guard_spawn_file_actions_addclose"]
 opaque spawnFileActionsAddClose
-    (actions : NativeHandle) (descriptor : Fd) : IO (SysResult Unit)
+    (actions : @& SpawnFileActions) (descriptor : Fd) : IO (SysResult Unit)
 
 @[extern "lean_process_guard_spawn_file_actions_adddup2"]
 opaque spawnFileActionsAddDup2
-    (actions : NativeHandle) (descriptor newDescriptor : Fd) : IO (SysResult Unit)
+    (actions : @& SpawnFileActions) (descriptor newDescriptor : Fd) : IO (SysResult Unit)
 
 @[extern "lean_process_guard_spawn_file_actions_destroy"]
-opaque spawnFileActionsDestroy (actions : NativeHandle) : IO (SysResult Unit)
+opaque spawnFileActionsDestroy (actions : @& SpawnFileActions) : IO (SysResult Unit)
 
 @[extern "lean_process_guard_spawn_attributes_init"]
-opaque spawnAttributesInit : IO (SysResult NativeHandle)
+opaque spawnAttributesInit : IO (SysResult SpawnAttributes)
 
 @[extern "lean_process_guard_spawn_attributes_setpgroup"]
 opaque spawnAttributesSetPgroup
-    (attributes : NativeHandle) (group : Pgid) : IO (SysResult Unit)
+    (attributes : @& SpawnAttributes) (group : Pgid) : IO (SysResult Unit)
 
 @[extern "lean_process_guard_spawn_attributes_setsigdefault"]
 opaque spawnAttributesSetSignalDefault
-    (attributes signalSet : NativeHandle) : IO (SysResult Unit)
+    (attributes : @& SpawnAttributes) (signalSet : @& SignalSet) : IO (SysResult Unit)
 
 @[extern "lean_process_guard_spawn_attributes_setflags"]
 opaque spawnAttributesSetFlags
-    (attributes : NativeHandle) (flags : UInt32) : IO (SysResult Unit)
+    (attributes : @& SpawnAttributes) (flags : UInt32) : IO (SysResult Unit)
 
 @[extern "lean_process_guard_spawn_attributes_destroy"]
-opaque spawnAttributesDestroy (attributes : NativeHandle) : IO (SysResult Unit)
+opaque spawnAttributesDestroy (attributes : @& SpawnAttributes) : IO (SysResult Unit)
 
+/-- Allocate an initialized empty signal set. -/
 @[extern "lean_process_guard_signal_set_init"]
-opaque signalSetInit : IO (SysResult NativeHandle)
+opaque signalSetInit : IO (SysResult SignalSet)
 
 @[extern "lean_process_guard_signal_set_empty"]
-opaque signalSetEmpty (signalSet : NativeHandle) : IO (SysResult Unit)
+opaque signalSetEmpty (signalSet : @& SignalSet) : IO (SysResult Unit)
 
 @[extern "lean_process_guard_signal_set_add"]
-opaque signalSetAdd (signalSet : NativeHandle) (signal : Int32) : IO (SysResult Unit)
+opaque signalSetAdd (signalSet : @& SignalSet) (signal : Int32) : IO (SysResult Unit)
 
-def signalSetDestroy (signalSet : NativeHandle) : IO Unit := nativeFree signalSet
+@[extern "lean_process_guard_signal_set_destroy"]
+opaque signalSetDestroy (signalSet : @& SignalSet) : IO (SysResult Unit)
 
 @[extern "lean_process_guard_posix_spawnp_raw"]
 opaque posixSpawnpRaw
     (file : @& String)
-    (actions attributes arguments environment : NativeHandle)
-    (borrowedArguments borrowedEnvironment : @& Array String) : IO (SysResult Pid)
+    (actions : @& SpawnFileActions) (attributes : @& SpawnAttributes)
+    (arguments environment : @& Array String) : IO (SysResult Pid)
 
 @[extern "lean_process_guard_execvp_raw"]
 opaque execvpRaw
-    (file : @& String) (arguments : NativeHandle)
-    (borrowedArguments : @& Array String) :
-    IO (SysResult Unit)
+    (file : @& String) (arguments : @& Array String) : IO (SysResult Unit)
 
 end ProcessGuard.Posix.Native

@@ -44,7 +44,7 @@ def NativeStep (names : ResourceNames) :
   | _, before, .take original, result, after =>
       StdinNativeStep names before.world (.take original) (result.map Subtype.val) after.world ∧
         after.active = before.active ∧ after.cached = before.cached
-  | _, before, .close _ _ stdin _, result, after =>
+  | _, before, .close _ stdin _, result, after =>
       StdinNativeStep names before.world (.close stdin) (result.map fun _ => ()) after.world ∧
         after.active = before.active ∧ after.cached = before.cached
 
@@ -583,11 +583,6 @@ structure Boundary (names : ResourceNames) (io : MonadSemantics IO State)
 def FailureFrame (before after : State) : Prop :=
   ResourceAdvance [] before.world after.world ∧ after.active = before.active ∧ after.cached = before.cached
 
-/-- Explicit half-close may flush first. Only its frame needs a separate assumption. -/
-def FlushCloseFrame (io : MonadSemantics IO State) (closeHandle : IO.FS.Handle → IO (SysResult Unit)) : Prop :=
-  ∀ {stdin before after result},
-    io.execute (flushAndCloseWriteHandle closeHandle stdin) before result after → FailureFrame before after
-
 structure FailureBoundary (io : MonadSemantics IO State)
     (atomic : MonadSemantics (Std.AtomicT (Option StdinEffects.ChildState) IO) State)
     (exceptions : ExceptionBoundary IO io)
@@ -604,9 +599,8 @@ structure FailureBoundary (io : MonadSemantics IO State)
     atomicExceptions.fails (liftM action) before error after → exceptions.fails action before error after
   transfer : ∀ {original before after error},
     exceptions.fails (StdinEffects.invoke closeWriteHandle (.take original)) before error after → FailureFrame before after
-  flush : FlushCloseFrame io closeHandle
-  close : ∀ flush, ∀ {stdin before after error},
-    exceptions.fails (StdinEffects.invoke (StdinEffects.closeEndpoint closeHandle flush) (.close stdin)) before error after → FailureFrame before after
+  close : ∀ {stdin before after error},
+    exceptions.fails (StdinEffects.invoke closeHandle (.close stdin)) before error after → FailureFrame before after
 
 theorem take_exception_frame (io : MonadSemantics IO State) (exceptions : ExceptionBoundary IO io)
     (native : ∀ {original before after error},
@@ -658,8 +652,8 @@ theorem invoke_release_exception_frame (io : MonadSemantics IO State)
   | publish release => exact False.elim (boundary.publish failed)
   | retain child => exact False.elim (boundary.retain failed)
   | take child => exact take_exception_frame io exceptions boundary.transfer child before after error (boundary.lift_inv failed)
-  | close flush child stdin transferred =>
-      exact close_exception_frame io exceptions _ (boundary.close flush) child stdin transferred
+  | close child stdin transferred =>
+      exact close_exception_frame io exceptions _ boundary.close child stdin transferred
         before after error (boundary.lift_inv failed)
 
 theorem take_io_refines (names : ResourceNames) (io : MonadSemantics IO State)
@@ -698,7 +692,7 @@ theorem take_io_refines (names : ResourceNames) (io : MonadSemantics IO State)
               cases state
               exact primitive
 
-theorem close_io_refines (names : ResourceNames) (io : MonadSemantics IO State) (flush : Bool)
+theorem close_io_refines (names : ResourceNames) (io : MonadSemantics IO State)
     (closeHandle : IO.FS.Handle → IO (SysResult Unit))
     (native : ∀ {stdin before after result},
       io.execute (StdinEffects.invoke closeHandle (.close stdin)) before result after →
@@ -707,7 +701,7 @@ theorem close_io_refines (names : ResourceNames) (io : MonadSemantics IO State) 
     (transferred : StdinEffects.Transferred child stdin) (before after : State)
     (result : SysResult (StdinEffects.Receipt child.pid))
     (execution : io.execute (StdinEffects.closeChecked closeHandle child stdin transferred)
-      before result after) : NativeStep names before (.close flush child stdin transferred) result after := by
+      before result after) : NativeStep names before (.close child stdin transferred) result after := by
   obtain ⟨middle, checked, closed, returned⟩ := io.bind_inv execution
   rcases checked with ⟨outcome, certificate⟩
   have observed : ∃ trace, Executes (StdinEffects.closeProgram stdin) trace outcome ∧
@@ -736,16 +730,11 @@ theorem close_io_refines (names : ResourceNames) (io : MonadSemantics IO State) 
               cases state
               exact primitive
 
-def Flushes : {α : Type} → StdinEffects.ReleaseOperation α → Prop
-  | _, .close flush _ _ _ => flush = true
-  | _, _ => False
-
 theorem invoke_refines (names : ResourceNames) (io : MonadSemantics IO State)
     (atomic : MonadSemantics (Std.AtomicT (Option StdinEffects.ChildState) IO) State)
     (released : Std.Mutex (Option StdinEffects.Release)) (closeHandle : IO.FS.Handle → IO (SysResult Unit))
     (boundary : Boundary names io atomic released closeHandle)
     {α : Type} (operation : StdinEffects.ReleaseOperation α) (before after : State) (result : α)
-    (flushCloseFrame : Flushes operation → FlushCloseFrame io closeHandle)
     (execution : atomic.execute (StdinEffects.invokeRelease released closeHandle operation) before result after) :
     NativeStep names before operation result after := by
   cases operation with
@@ -756,22 +745,9 @@ theorem invoke_refines (names : ResourceNames) (io : MonadSemantics IO State)
   | take original =>
       exact take_io_refines names io boundary.transfer original before after result
         (boundary.lift_inv execution)
-  | close flush child stdin transferred =>
-      refine close_io_refines names io flush (StdinEffects.closeEndpoint closeHandle flush) ?_
+  | close child stdin transferred =>
+      exact close_io_refines names io closeHandle boundary.close
         child stdin transferred before after result (boundary.lift_inv execution)
-      cases flush with
-      | false => exact boundary.close
-      | true =>
-        intro stdin before after result closed
-        obtain ⟨frame, active, cached⟩ := flushCloseFrame rfl closed
-        refine ⟨⟨frame, ?_⟩, active, cached⟩
-        obtain ⟨middle, flushed, _, rest⟩ := io.bind_inv closed
-        obtain ⟨last, outcome, raw, returned⟩ := io.bind_inv rest
-        obtain ⟨same, unchanged⟩ := io.pure_inv returned
-        cases unchanged
-        cases same
-        have retired := (boundary.close (stdin := stdin) raw).1.2
-        cases flushed <;> cases outcome <;> first | trivial | exact retired
 
 /-- Post-exit release only closes the retained endpoint directly, including on retries. -/
 private theorem release_observations (names : ResourceNames) (io : MonadSemantics IO State)
@@ -781,42 +757,11 @@ private theorem release_observations (names : ResourceNames) (io : MonadSemantic
     (action : String) (before after : State) (result : Except Error StdinEffects.Release)
     (execution : atomic.execute (StdinEffects.releaseCached released closeHandle action) before result after) :
     ∃ trace, Executes (StdinEffects.releaseProgram action) trace result ∧
-      Observes (NativeStep names) before trace after := by
-  have noFlush : (StdinEffects.releaseProgram action).All (fun op => ¬ Flushes op) := by
-    have finish : ∀ child stdin transferred, (StdinEffects.finishRelease child stdin transferred action).All
-        (fun op => ¬ Flushes op) := by
-      intro child stdin transferred
-      refine ⟨by simp [Flushes], ?_⟩
-      intro result
-      cases result <;> simp [StdinEffects.publishRelease, Program.All, Flushes]
-    refine ⟨by simp [Flushes], ?_⟩
-    intro current
-    cases current with
-    | none => exact ⟨by simp [Flushes], fun _ => trivial⟩
-    | some child =>
-      cases child with
-      | stdinClosed => simp [StdinEffects.publishRelease, Program.All, Flushes]
-      | stdinClosePending => exact finish _ _ _
-      | piped =>
-        refine ⟨by simp [Flushes], ?_⟩
-        intro result
-        cases result with
-        | error => trivial
-        | ok => exact ⟨by simp [Flushes], fun _ => finish _ _ _⟩
-  obtain ⟨trace, followed, observed⟩ := Program.interpretValue_refines atomic
-    (fun first op value last => atomic.execute (StdinEffects.invokeRelease released closeHandle op) first value last)
-    (StdinEffects.invokeRelease released closeHandle) (fun ran => ran)
+      Observes (NativeStep names) before trace after :=
+  Program.interpretValue_refines atomic (NativeStep names)
+    (StdinEffects.invokeRelease released closeHandle)
+    (fun ran => invoke_refines names io atomic released closeHandle boundary _ _ _ _ ran)
     (StdinEffects.releaseProgram action) before after result execution
-  refine ⟨trace, followed, ?_⟩
-  clear execution
-  generalize StdinEffects.releaseProgram action = program at followed noFlush
-  induction followed generalizing before with
-  | done => cases observed; exact .nil
-  | call _ ih =>
-    cases observed with
-    | cons called rest =>
-      exact .cons (invoke_refines names io atomic released closeHandle boundary _ _ _ _
-        (fun flush => False.elim (noFlush.1 flush)) called) (ih _ rest (noFlush.2 _))
 
 /-- The actual cached child-release action preserves ownership and proves exact stdin retirement. -/
 theorem release_io_refines (names : ResourceNames) (io : MonadSemantics IO State)
@@ -836,7 +781,7 @@ theorem release_io_refines (names : ResourceNames) (io : MonadSemantics IO State
 theorem close_input_io_refines (names : ResourceNames) (io : MonadSemantics IO State)
     (atomic : MonadSemantics (Std.AtomicT (Option StdinEffects.ChildState) IO) State)
     (released : Std.Mutex (Option StdinEffects.Release)) (closeHandle : IO.FS.Handle → IO (SysResult Unit))
-    (boundary : Boundary names io atomic released closeHandle) (flush : FlushCloseFrame io closeHandle)
+    (boundary : Boundary names io atomic released closeHandle)
     (pid : UInt32) (identity lease : Nat) (action : String) (before after : State)
     (result : Except Error Unit) (valid : Invariant names pid identity lease before)
     (execution : atomic.execute (StdinEffects.closeInput released closeHandle action) before result after) :
@@ -844,7 +789,7 @@ theorem close_input_io_refines (names : ResourceNames) (io : MonadSemantics IO S
   obtain ⟨trace, followed, observed⟩ := Program.interpretValue_refines atomic (NativeStep names)
     (StdinEffects.invokeRelease released closeHandle)
     (fun {_} {_} {_} {_} {_} ran =>
-      invoke_refines names io atomic released closeHandle boundary _ _ _ _ (fun _ => flush) ran)
+      invoke_refines names io atomic released closeHandle boundary _ _ _ _ ran)
     (StdinEffects.closeInputProgram action) before after result execution
   exact close_input_refines names pid identity lease action before after trace result valid followed observed
 
@@ -862,7 +807,7 @@ theorem close_input_exception_preserves (names : ResourceNames) (io : MonadSeman
   obtain ⟨α, operation, trace, failedAt, invoked, observed, failed⟩ :=
     Program.interpretValue_exception atomic atomicExceptions (NativeStep names) (StdinEffects.invokeRelease released closeHandle)
       (fun {_} {_} {_} {_} {_} ran =>
-        invoke_refines names io atomic released closeHandle boundary _ _ _ _ (fun _ => failureBoundary.flush) ran)
+        invoke_refines names io atomic released closeHandle boundary _ _ _ _ ran)
       (StdinEffects.closeInputProgram action) before after error failed
   have prefixValid := close_input_prefix_preserves names pid identity lease action before failedAt trace operation valid invoked observed
   obtain ⟨frame, active, cached⟩ := invoke_release_exception_frame io atomic exceptions atomicExceptions released closeHandle
@@ -883,7 +828,7 @@ theorem release_exception_preserves (names : ResourceNames) (io : MonadSemantics
   obtain ⟨α, operation, trace, failedAt, invoked, observed, failed⟩ :=
     Program.interpretValue_exception atomic atomicExceptions (NativeStep names) (StdinEffects.invokeRelease released closeHandle)
       (fun {_} {_} {_} {_} {_} ran =>
-        invoke_refines names io atomic released closeHandle boundary _ _ _ _ (fun _ => failureBoundary.flush) ran)
+        invoke_refines names io atomic released closeHandle boundary _ _ _ _ ran)
       (StdinEffects.releaseProgram action) before after error failed
   have prefixValid := release_prefix_preserves names pid identity lease action before failedAt trace operation valid invoked observed
   obtain ⟨frame, active, cached⟩ := invoke_release_exception_frame io atomic exceptions atomicExceptions released closeHandle
@@ -903,7 +848,7 @@ theorem close_input_catch_preserves (names : ResourceNames) (io : MonadSemantics
       (fun error => pure (.error (.process action (toString error))))) before result after) :
     Invariant names pid identity lease after := by
   rcases atomicExceptions.catch_inv execution with original | ⟨failedAt, error, failed, handled⟩
-  · exact (close_input_io_refines names io atomic released closeHandle boundary failureBoundary.flush
+  · exact (close_input_io_refines names io atomic released closeHandle boundary
       pid identity lease action before after result valid original).1
   · have unchanged := (atomic.pure_inv handled).2
     exact unchanged ▸ close_input_exception_preserves names io atomic exceptions atomicExceptions released closeHandle
@@ -962,7 +907,7 @@ theorem History.preserves (names : ResourceNames) (io : MonadSemantics IO State)
   induction history with
   | initial => exact valid
   | closeInput previous ran ih =>
-    exact (close_input_io_refines names io atomic released closeHandle boundary failureBoundary.flush
+    exact (close_input_io_refines names io atomic released closeHandle boundary
       pid identity lease _ _ _ _ ih ran).1
   | release previous ran ih => exact (release_io_refines names io atomic released closeHandle boundary pid identity lease _ _ _ _ ih ran).1
   | caughtCloseInput previous ran ih =>
@@ -1006,7 +951,7 @@ theorem release_io_frame (names : ResourceNames) (io : MonadSemantics IO State)
     have frame : ResourceAdvance [] first.world middle.world := by
       cases operation with
       | current | cached | publish _ | retain _ => exact step.1
-      | take _ | close _ _ _ _ => exact step.1.1
+      | take _ | close _ _ _ => exact step.1.1
     exact ResourceAdvance.trans [] _ _ _ frame ih
 
 theorem child_wait_io_refines_reaping
@@ -1048,6 +993,10 @@ theorem child_poll_io_refines_reaping
 /- The active-child mutex protects the paired active/cache ghost view. -/
 structure LockBoundary (io : MonadSemantics IO ResourceState)
     (atomic : MonadSemantics (Std.AtomicT (Option StdinEffects.ChildState) IO) State) where
+  /-- The outer stdin mutex serializes endpoint users without delaying a root observation. -/
+  input : Memory.Boundary Unit ResourceState io
+  inputEnter : ∀ {mutex before after}, input.enter mutex before after → ResourceAdvance [] before after
+  inputLeave : ∀ {mutex before after}, input.leave mutex before after → ResourceAdvance [] before after
   enter : Std.Mutex (Option StdinEffects.ChildState) → ResourceState → ResourceState → Prop
   leave : Std.Mutex (Option StdinEffects.ChildState) → ResourceState → ResourceState → Prop
   contents : Std.Mutex (Option StdinEffects.ChildState) → State → Prop
@@ -1128,7 +1077,6 @@ structure ControlInvariant (names : ResourceNames) (io : MonadSemantics IO Resou
     (released : Std.Mutex (Option StdinEffects.Release))
     (closeHandle : IO.FS.Handle → IO (SysResult Unit)) : Prop where
   native : Boundary names childIO atomic released closeHandle
-  flush : FlushCloseFrame childIO closeHandle
   owned : ∀ state, locking.contents children state → SourceAccess atomic released closeHandle state →
     Invariant names pid identity lease state
   enter : ∀ before after, locking.enter children before after → ResourceAdvance [] before after
@@ -1151,7 +1099,6 @@ theorem ControlInvariant.from_history (names : ResourceNames) (io : MonadSemanti
     (leave : ∀ before after, locking.leave children before after → ResourceAdvance [] before after) :
     ControlInvariant names io childIO atomic locking child.pid (names.child child) (names.stdin child) children released closeHandle := {
   native := native
-  flush := failureBoundary.flush
   owned := fun state contents _ => History.from_spawn names childIO atomic released closeHandle native exceptions atomicExceptions failureBoundary child initial state
     (histories state contents)
   enter := enter
@@ -1219,11 +1166,22 @@ theorem close_stdin_refines_retirement
       ControlInvariant names io childIO atomic locking pid identity lease children released closeHandle))
     (before after : ResourceState)
     (execution : io.execute handle.closeStdin before (.ok ()) after) : after.retired lease = true := by
-  obtain ⟨first, last, _, left, firstCell, _, ran⟩ := locking.lock_inv execution
+  obtain ⟨_, _, _, _, _, released, _, _, lifted⟩ := locking.input.lock_inv execution
+  obtain ⟨_, closedInput⟩ := locking.input.lift_inv lifted
+  obtain ⟨_, flushed, _, continued⟩ := io.bind_inv closedInput
+  obtain ⟨closedAt, closed, closedCell, returned⟩ := io.bind_inv continued
+  obtain ⟨same, unchanged⟩ := io.pure_inv returned
+  have success : closed = .ok () := by
+    cases flushed with
+    | error _ => cases same
+    | ok _ => exact same.symm
+  subst closed
+  obtain ⟨first, last, _, left, firstCell, _, ran⟩ := locking.lock_inv closedCell
   have ran := catch_error_success atomic catching _ _ _ _ _ ran
-  have retired := (close_input_io_refines names childIO atomic _ _ control.native control.flush
+  have retired := (close_input_io_refines names childIO atomic _ _ control.native
     pid identity lease "close stdin" first last (.ok ())
     (control.owned first firstCell (.inl ⟨"close stdin", last, .ok (), ran⟩)) ran).2 rfl
-  exact (control.unlock last.world after left).retired lease retired
+  subst closedAt
+  exact (locking.inputLeave released).retired lease ((control.unlock last.world _ left).retired lease retired)
 
 end Process.ChildRetirement

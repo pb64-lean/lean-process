@@ -475,7 +475,7 @@ theorem acquired_client_source_history (io : MonadSemantics IO world)
         memory.contents mutex acquired state) ∧
       SourceSections memory.atomic exceptions ClientOperation.invoke interference
         (initialized, ProtocolState.initial) sections (acquired, state) := by
-  obtain ⟨same, allocated, initial, fresh⟩ :=
+  obtain ⟨same, _, _, allocated, initial, fresh⟩ :=
     ChannelEpoch.client_initializes_protocol io memory allocation descriptor before initialized client created
   obtain ⟨sections, state, journal, contents⟩ := native.acquired allocated sourceScope entered
   exact ⟨sections, state, same, ⟨journal, contents⟩, native.ordered journal initial contents⟩

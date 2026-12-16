@@ -16,7 +16,7 @@ open Process.Effect ProcessGuard ProcessGuard.Posix Process.Ownership Process.Re
 
 /-- Directory streams retain the exact filesystem descriptor adopted by fdopendir. -/
 structure DirectoryView (world : Type) where
-  descriptor : world → NativeHandle → Option Fd
+  descriptor : world → DirectoryStream → Option Fd
 
 /--
 Single-operation ownership contracts for the supervisor's ambient work. Closing
@@ -105,7 +105,7 @@ private theorem signal_retains (lifted : BaseLiftBoundary base io)
 private theorem wait_retains (pid : Pid) (before after : world) (result : SysResult (Option WaitStatus))
     (held : Fd) (lease : Nat) (live : LiveLease (kernel before) held lease)
     (execution : io.execute (Posix.waitPidNoHang pid) before result after) : LiveLease (kernel after) held lease := by
-  unfold Posix.waitPidNoHang at execution
+  unfold Posix.waitPidNoHang Posix.waitPidOnce at execution
   split at execution
   · cases (io.pure_inv execution).2; exact live
   · obtain ⟨waitedAt, waited, waiting, continued⟩ := io.bind_inv execution
@@ -179,7 +179,7 @@ private theorem close_retains (descriptor : Fd) (before after : world) (result :
   exact native.close closing held lease (by simpa) live
 
 private theorem lease_contents_retains (runtime : Machine.LoopBoundary io)
-    (stream : NativeHandle) (descriptor : Fd) (before after : world) (result : OperationLeaseState)
+    (stream : DirectoryStream) (descriptor : Fd) (before after : world) (result : OperationLeaseState)
     (held : Fd) (lease : Nat) (live : LiveLease (kernel before) held lease)
     (owned : directories.descriptor before stream = some descriptor)
     (execution : io.execute (Posix.operationLeaseContents stream) before result after) :

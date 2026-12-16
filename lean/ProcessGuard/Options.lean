@@ -114,6 +114,13 @@ private def finishSupervisor
     let credentialDirectory ← match draft.credentialDirectory with
       | some path => pure path
       | none => parseFailure .supervisor "--credential-directory is required"
+    -- Reject explicit overlap here. The supervisor also checks the opened
+    -- directories by identity before creating the lock, including relative paths.
+    if let some path := draft.lifetimeLock then
+      let directory := if credentialDirectory.endsWith "/" then credentialDirectory
+        else credentialDirectory ++ "/"
+      if path == credentialDirectory || path.startsWith directory then
+        parseFailure .supervisor "--lifetime-lock must be outside --credential-directory"
     pure (.supervisor {
       credentialDirectory
       command

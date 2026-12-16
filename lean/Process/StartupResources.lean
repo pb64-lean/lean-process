@@ -98,7 +98,8 @@ theorem finished_error_preserves_borrow (base : MonadSemantics BaseIO ResourceSt
 theorem poll_none_native (io : MonadSemantics IO world) (catching : CatchBoundary IO io)
     (child : IO.Process.Child config) (before after : world)
     (execution : io.execute (RootEffects.pollChecked child) before (.ok none) after) :
-    io.execute child.tryWait before none after := by
+    io.execute (waitPidNoHang child.pid) before (.ok none) after ∨
+      io.execute (waitPidNoHang child.pid) before (.error Errno.interrupted) after := by
   obtain ⟨sampledAt, checked, polled, returned⟩ := io.bind_inv execution
   rcases checked with ⟨result, certificate⟩
   obtain ⟨trace, followed, observed⟩ := Program.interpret_refines io
@@ -121,9 +122,16 @@ theorem poll_none_native (io : MonadSemantics IO world) (catching : CatchBoundar
           have original := catch_error_success io catching _ id before after none sampled
           obtain ⟨sampledAt, result, ran, returned⟩ := io.bind_inv original
           obtain ⟨same, unchanged⟩ := io.pure_inv returned
-          cases same
           cases unchanged
-          exact ran
+          cases result with
+          | ok status =>
+            cases status with
+            | none => exact .inl ran
+            | some status => cases same
+          | error error =>
+            by_cases equal : error = Errno.interrupted
+            · exact .inr (equal ▸ ran)
+            · simp [RootEffects.pollResult, Model.Managed.waitFailure, equal] at same
 
 theorem poll_cached_none_source (io : MonadSemantics IO world)
     (memory : Memory.Boundary (Option RootEffects.Observation) world io)
@@ -152,8 +160,8 @@ theorem poll_cached_none_source (io : MonadSemantics IO world)
         cases (memory.atomic.pure_inv returned).1
 
 structure PollFrames (io : MonadSemantics IO ResourceState) (owned : List Fd) : Prop where
-  poll : ∀ {config} {child : IO.Process.Child config} {before after},
-    io.execute child.tryWait before none after → ResourceAdvance owned before after
+  poll : ∀ {pid before after result},
+    io.execute (waitPidNoHang pid) before result after → ResourceAdvance owned before after
 
 structure LockedFrames (io : MonadSemantics IO ResourceState)
     (memory : Memory.Boundary cell ResourceState io) (owned : List Fd) : Prop where
@@ -170,8 +178,9 @@ theorem poll_none_preserves_owned (io : MonadSemantics IO ResourceState) (catchi
   obtain ⟨first, last, initial, final, entered, left, _, _, executed⟩ := memory.lock_inv execution
   have sampled := poll_cached_none_source io memory _ (first, initial) (last, final) executed
   have native := poll_none_native io catching child first last sampled
+  have frame : ResourceAdvance owned first last := native.elim (fun ran => polling.poll ran) (fun ran => polling.poll ran)
   exact (locked.enter rootExit before first entered).trans owned _ _ _
-    ((polling.poll native).trans owned _ _ _ (locked.leave rootExit last after left))
+    (frame.trans owned _ _ _ (locked.leave rootExit last after left))
 
 structure ClockFrames (base : MonadSemantics BaseIO ResourceState) (owned : List Fd) : Prop where
   clock : ∀ {before after result},

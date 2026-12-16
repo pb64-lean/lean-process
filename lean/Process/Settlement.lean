@@ -233,7 +233,7 @@ theorem unlink_io_success_frame (semantics : MonadSemantics IO ResourceState)
     exact ⟨frame, lease, firstOwned, missing⟩
 
 /--
-`Child.wait` and positive `tryWait` reap the exact exclusively owned child.
+Terminal waitpid results reap the exact exclusively owned child.
 Exclusive custody excludes external waiters and automatic SIGCHLD reaping;
 negative returns and a zero-result poll do not consume the child identity.
 -/

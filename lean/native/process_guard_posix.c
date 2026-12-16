@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stddef.h>
@@ -133,14 +134,6 @@ static lean_obj_res raw_stat_result(const struct stat *information) {
     lean_array_set_core(fields, 7, lean_box_uint64(raw_timespec_nanoseconds(modified)));
     lean_array_set_core(fields, 8, lean_box_uint64(raw_timespec_nanoseconds(changed)));
     return raw_sys_ok(fields);
-}
-
-static size_t raw_handle(const void *pointer) {
-    return (size_t)(uintptr_t)pointer;
-}
-
-static void *raw_pointer(size_t handle) {
-    return (void *)(uintptr_t)handle;
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_program_name_raw(void) {
@@ -397,6 +390,10 @@ LEAN_EXPORT lean_obj_res lean_process_guard_write_raw(
     size_t offset,
     size_t count
 ) {
+    size_t size = lean_sarray_size(bytes);
+    if (offset > size || count > size - offset) {
+        return raw_sys_error(EINVAL);
+    }
     ssize_t result = write(
         (int32_t)descriptor,
         lean_sarray_cptr(bytes) + offset,
@@ -445,12 +442,21 @@ LEAN_EXPORT lean_obj_res lean_process_guard_access_raw(
     return result == -1 ? raw_sys_error(errno) : raw_sys_ok_unit();
 }
 
+/* The kernel must never scan beyond a borrowed byte path. */
+static int terminated_path(b_lean_obj_arg bytes) {
+    size_t size = lean_sarray_size(bytes);
+    return size != 0 && lean_sarray_cptr(bytes)[size - 1] == 0;
+}
+
 LEAN_EXPORT lean_obj_res lean_process_guard_openat_raw(
     uint32_t directory,
     b_lean_obj_arg name,
     uint32_t flags,
     uint32_t mode
 ) {
+    if (!terminated_path(name)) {
+        return raw_sys_error(EINVAL);
+    }
     int result = openat(
         (int32_t)directory,
         (const char *)lean_sarray_cptr(name),
@@ -467,6 +473,9 @@ LEAN_EXPORT lean_obj_res lean_process_guard_mkdirat_raw(
     b_lean_obj_arg name,
     uint32_t mode
 ) {
+    if (!terminated_path(name)) {
+        return raw_sys_error(EINVAL);
+    }
     int result = mkdirat(
         (int32_t)directory,
         (const char *)lean_sarray_cptr(name),
@@ -486,6 +495,9 @@ LEAN_EXPORT lean_obj_res lean_process_guard_fstatat_raw(
     b_lean_obj_arg name,
     uint32_t flags
 ) {
+    if (!terminated_path(name)) {
+        return raw_sys_error(EINVAL);
+    }
     struct stat information;
     int result = fstatat(
         (int32_t)directory,
@@ -559,6 +571,9 @@ LEAN_EXPORT lean_obj_res lean_process_guard_unlinkat_raw(
     b_lean_obj_arg name,
     uint32_t flags
 ) {
+    if (!terminated_path(name)) {
+        return raw_sys_error(EINVAL);
+    }
     int result = unlinkat(
         (int32_t)directory,
         (const char *)lean_sarray_cptr(name),
@@ -573,6 +588,9 @@ LEAN_EXPORT lean_obj_res lean_process_guard_renameat_raw(
     uint32_t new_directory,
     b_lean_obj_arg new_name
 ) {
+    if (!terminated_path(old_name) || !terminated_path(new_name)) {
+        return raw_sys_error(EINVAL);
+    }
     int result = renameat(
         (int32_t)old_directory,
         (const char *)lean_sarray_cptr(old_name),
@@ -589,6 +607,9 @@ LEAN_EXPORT lean_obj_res lean_process_guard_linkat_raw(
     b_lean_obj_arg new_name,
     uint32_t flags
 ) {
+    if (!terminated_path(old_name) || !terminated_path(new_name)) {
+        return raw_sys_error(EINVAL);
+    }
     int result = linkat(
         (int32_t)old_directory,
         (const char *)lean_sarray_cptr(old_name),
@@ -599,32 +620,155 @@ LEAN_EXPORT lean_obj_res lean_process_guard_linkat_raw(
     return result == -1 ? raw_sys_error(errno) : raw_sys_ok_unit();
 }
 
-LEAN_EXPORT lean_obj_res lean_process_guard_fdopendir_raw(uint32_t descriptor) {
-    DIR *result = fdopendir((int32_t)descriptor);
-    return result == NULL
-        ? raw_sys_error(errno)
-        : raw_sys_ok(lean_box_usize(raw_handle(result)));
+/*
+ * Every use borrows the external object, so its finalizer cannot run until
+ * all calls return. Aliases can still be used on different Lean tasks: lock
+ * through each operation (including copying a dirent), and consume the
+ * resource exactly once even if the native close reports an error.
+ */
+enum handle_kind { CLOSED, DIRECTORY, FILE_ACTIONS, ATTRIBUTES, SIGNAL_SET };
+
+struct native_handle {
+    pthread_mutex_t mutex;
+    enum handle_kind kind;
+    union {
+        DIR *directory;
+        posix_spawn_file_actions_t actions;
+        posix_spawnattr_t attributes;
+        sigset_t signals;
+    };
+};
+
+static int destroy_resource(struct native_handle *handle) {
+    int status = 0;
+    switch (handle->kind) {
+        case DIRECTORY:
+            if (closedir(handle->directory) == -1) {
+                status = errno;
+            }
+            break;
+        case FILE_ACTIONS:
+            status = posix_spawn_file_actions_destroy(&handle->actions);
+            break;
+        case ATTRIBUTES:
+            status = posix_spawnattr_destroy(&handle->attributes);
+            break;
+        case SIGNAL_SET:
+        case CLOSED:
+            break;
+    }
+    handle->kind = CLOSED;
+    return status;
 }
 
-LEAN_EXPORT lean_obj_res lean_process_guard_readdir_raw(size_t directory) {
+static void finalize_handle(void *data) {
+    struct native_handle *handle = data;
+    (void)destroy_resource(handle);
+    pthread_mutex_destroy(&handle->mutex);
+    free(handle);
+}
+
+static void visit_handle(void *data, b_lean_obj_arg visitor) {
+    /* The payload contains no Lean references. */
+    (void)data;
+    (void)visitor;
+}
+
+static lean_external_class *handle_class;
+static pthread_once_t handle_once = PTHREAD_ONCE_INIT;
+
+static void register_handle_class(void) {
+    handle_class = lean_register_external_class(finalize_handle, visit_handle);
+}
+
+static struct native_handle *new_handle(void) {
+    struct native_handle *handle = calloc(1, sizeof(*handle));
+    if (handle == NULL) {
+        return NULL;
+    }
+    int status = pthread_mutex_init(&handle->mutex, NULL);
+    if (status != 0) {
+        free(handle);
+        errno = status;
+        return NULL;
+    }
+    return handle;
+}
+
+static lean_obj_res wrap_handle(
+    struct native_handle *handle, enum handle_kind kind, int status
+) {
+    if (status != 0) {
+        finalize_handle(handle); /* still CLOSED */
+        return raw_sys_error(status);
+    }
+    handle->kind = kind;
+    pthread_once(&handle_once, register_handle_class);
+    return raw_sys_ok(lean_alloc_external(handle_class, handle));
+}
+
+/* A call borrowing two objects locks FILE_ACTIONS before ATTRIBUTES before SIGNAL_SET. */
+static struct native_handle *lock_handle(b_lean_obj_arg object, enum handle_kind kind) {
+    if (lean_is_scalar(object) || !lean_is_external(object) ||
+        lean_get_external_class(object) != handle_class) {
+        return NULL;
+    }
+    struct native_handle *handle = lean_get_external_data(object);
+    if (pthread_mutex_lock(&handle->mutex) != 0) {
+        return NULL;
+    }
+    if (handle->kind != kind) {
+        pthread_mutex_unlock(&handle->mutex);
+        return NULL;
+    }
+    return handle;
+}
+
+static lean_obj_res unlock_status(struct native_handle *handle, int status) {
+    pthread_mutex_unlock(&handle->mutex);
+    return raw_status(status);
+}
+
+static lean_obj_res close_handle(b_lean_obj_arg object, enum handle_kind kind) {
+    struct native_handle *handle = lock_handle(object, kind);
+    if (handle == NULL) {
+        return raw_sys_error(EINVAL);
+    }
+    return unlock_status(handle, destroy_resource(handle));
+}
+
+LEAN_EXPORT lean_obj_res lean_process_guard_fdopendir_raw(uint32_t descriptor) {
+    struct native_handle *handle = new_handle();
+    if (handle == NULL) {
+        return raw_sys_error(errno);
+    }
+    handle->directory = fdopendir((int32_t)descriptor);
+    return wrap_handle(handle, DIRECTORY, handle->directory == NULL ? errno : 0);
+}
+
+LEAN_EXPORT lean_obj_res lean_process_guard_readdir_raw(b_lean_obj_arg directory) {
+    struct native_handle *handle = lock_handle(directory, DIRECTORY);
+    if (handle == NULL) {
+        return raw_sys_error(EINVAL);
+    }
     errno = 0;
-    struct dirent *entry = readdir((DIR *)raw_pointer(directory));
+    struct dirent *entry = readdir(handle->directory);
     if (entry == NULL) {
-        return errno == 0
-            ? raw_sys_ok(lean_box(0))
-            : raw_sys_error(errno);
+        int status = errno;
+        pthread_mutex_unlock(&handle->mutex);
+        return status == 0 ? raw_sys_ok(lean_box(0)) : raw_sys_error(status);
     }
     size_t length = strlen(entry->d_name);
     lean_object *bytes = lean_alloc_sarray(1, length, length);
     memcpy(lean_sarray_cptr(bytes), entry->d_name, length);
+    pthread_mutex_unlock(&handle->mutex);
     lean_object *some = lean_alloc_ctor(1, 1, 0);
     lean_ctor_set(some, 0, bytes);
     return raw_sys_ok(some);
 }
 
-LEAN_EXPORT lean_obj_res lean_process_guard_closedir_raw(size_t directory) {
-    int result = closedir((DIR *)raw_pointer(directory));
-    return result == -1 ? raw_sys_error(errno) : raw_sys_ok_unit();
+LEAN_EXPORT lean_obj_res lean_process_guard_closedir_raw(b_lean_obj_arg directory) {
+    return close_handle(directory, DIRECTORY);
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_socketpair_raw(
@@ -653,6 +797,10 @@ LEAN_EXPORT lean_obj_res lean_process_guard_fcntl_raw(
     uint32_t command,
     uint32_t argument
 ) {
+    /* Other commands may interpret the variadic argument as a pointer. */
+    if (command != F_GETFD && command != F_SETFD && command != F_DUPFD_CLOEXEC) {
+        return raw_sys_error(EINVAL);
+    }
     int result = fcntl(
         (int32_t)descriptor,
         (int)(int32_t)command,
@@ -670,6 +818,10 @@ LEAN_EXPORT lean_obj_res lean_process_guard_setsockopt_timeval_raw(
     uint64_t seconds,
     uint32_t microseconds
 ) {
+    /* The option selects the payload type. Only accept timeval options. */
+    if (level != SOL_SOCKET || (option != SO_RCVTIMEO && option != SO_SNDTIMEO)) {
+        return raw_sys_error(EINVAL);
+    }
     struct timeval value = {
         .tv_sec = (time_t)(int64_t)seconds,
         .tv_usec = (suseconds_t)(int32_t)microseconds,
@@ -717,163 +869,175 @@ LEAN_EXPORT uint8_t lean_process_guard_wait_status_terminated_raw(uint32_t statu
     return WIFEXITED((int)status) || WIFSIGNALED((int)status);
 }
 
-LEAN_EXPORT lean_obj_res lean_process_guard_cstring_vector_alloc(size_t count) {
-    char **vector = calloc(count + 1, sizeof(char *));
-    return vector == NULL
-        ? raw_sys_error(errno)
-        : raw_sys_ok(lean_box_usize(raw_handle(vector)));
-}
-
-LEAN_EXPORT lean_obj_res lean_process_guard_cstring_vector_set(
-    size_t vector,
-    size_t index,
-    b_lean_obj_arg value
-) {
-    ((char **)raw_pointer(vector))[index] = (char *)lean_string_cstr(value);
-    return lean_io_result_mk_ok(lean_box(0));
-}
-
-LEAN_EXPORT lean_obj_res lean_process_guard_native_free(size_t handle) {
-    free(raw_pointer(handle));
-    return lean_io_result_mk_ok(lean_box(0));
-}
-
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_file_actions_init(void) {
-    posix_spawn_file_actions_t *actions = malloc(sizeof(*actions));
-    if (actions == NULL) {
+    struct native_handle *handle = new_handle();
+    if (handle == NULL) {
         return raw_sys_error(errno);
     }
-    int result = posix_spawn_file_actions_init(actions);
-    if (result != 0) {
-        free(actions);
-        return raw_sys_error(result);
-    }
-    return raw_sys_ok(lean_box_usize(raw_handle(actions)));
+    return wrap_handle(handle, FILE_ACTIONS, posix_spawn_file_actions_init(&handle->actions));
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_file_actions_addclose(
-    size_t actions,
+    b_lean_obj_arg actions,
     uint32_t descriptor
 ) {
-    return raw_status(posix_spawn_file_actions_addclose(
-        (posix_spawn_file_actions_t *)raw_pointer(actions),
-        (int32_t)descriptor
+    struct native_handle *handle = lock_handle(actions, FILE_ACTIONS);
+    if (handle == NULL) {
+        return raw_sys_error(EINVAL);
+    }
+    return unlock_status(handle, posix_spawn_file_actions_addclose(
+        &handle->actions, (int32_t)descriptor
     ));
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_file_actions_adddup2(
-    size_t actions,
+    b_lean_obj_arg actions,
     uint32_t descriptor,
     uint32_t new_descriptor
 ) {
-    return raw_status(posix_spawn_file_actions_adddup2(
-        (posix_spawn_file_actions_t *)raw_pointer(actions),
-        (int32_t)descriptor,
-        (int32_t)new_descriptor
+    struct native_handle *handle = lock_handle(actions, FILE_ACTIONS);
+    if (handle == NULL) {
+        return raw_sys_error(EINVAL);
+    }
+    return unlock_status(handle, posix_spawn_file_actions_adddup2(
+        &handle->actions, (int32_t)descriptor, (int32_t)new_descriptor
     ));
 }
 
-LEAN_EXPORT lean_obj_res lean_process_guard_spawn_file_actions_destroy(size_t actions) {
-    posix_spawn_file_actions_t *pointer =
-        (posix_spawn_file_actions_t *)raw_pointer(actions);
-    int result = posix_spawn_file_actions_destroy(pointer);
-    free(pointer);
-    return raw_status(result);
+LEAN_EXPORT lean_obj_res lean_process_guard_spawn_file_actions_destroy(b_lean_obj_arg actions) {
+    return close_handle(actions, FILE_ACTIONS);
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_init(void) {
-    posix_spawnattr_t *attributes = malloc(sizeof(*attributes));
-    if (attributes == NULL) {
+    struct native_handle *handle = new_handle();
+    if (handle == NULL) {
         return raw_sys_error(errno);
     }
-    int result = posix_spawnattr_init(attributes);
-    if (result != 0) {
-        free(attributes);
-        return raw_sys_error(result);
-    }
-    return raw_sys_ok(lean_box_usize(raw_handle(attributes)));
+    return wrap_handle(handle, ATTRIBUTES, posix_spawnattr_init(&handle->attributes));
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_setpgroup(
-    size_t attributes,
+    b_lean_obj_arg attributes,
     uint32_t group
 ) {
-    return raw_status(posix_spawnattr_setpgroup(
-        (posix_spawnattr_t *)raw_pointer(attributes),
-        (pid_t)group
-    ));
+    struct native_handle *handle = lock_handle(attributes, ATTRIBUTES);
+    if (handle == NULL) {
+        return raw_sys_error(EINVAL);
+    }
+    return unlock_status(handle, posix_spawnattr_setpgroup(&handle->attributes, (pid_t)group));
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_setsigdefault(
-    size_t attributes,
-    size_t signal_set
+    b_lean_obj_arg attributes,
+    b_lean_obj_arg signal_set
 ) {
-    return raw_status(posix_spawnattr_setsigdefault(
-        (posix_spawnattr_t *)raw_pointer(attributes),
-        (const sigset_t *)raw_pointer(signal_set)
-    ));
+    struct native_handle *handle = lock_handle(attributes, ATTRIBUTES);
+    if (handle == NULL) {
+        return raw_sys_error(EINVAL);
+    }
+    struct native_handle *signals = lock_handle(signal_set, SIGNAL_SET);
+    if (signals == NULL) {
+        return unlock_status(handle, EINVAL);
+    }
+    int status = posix_spawnattr_setsigdefault(&handle->attributes, &signals->signals);
+    pthread_mutex_unlock(&signals->mutex);
+    return unlock_status(handle, status);
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_setflags(
-    size_t attributes,
+    b_lean_obj_arg attributes,
     uint32_t flags
 ) {
-    return raw_status(posix_spawnattr_setflags(
-        (posix_spawnattr_t *)raw_pointer(attributes),
-        (short)flags
-    ));
+    struct native_handle *handle = lock_handle(attributes, ATTRIBUTES);
+    if (handle == NULL) {
+        return raw_sys_error(EINVAL);
+    }
+    return unlock_status(handle, posix_spawnattr_setflags(&handle->attributes, (short)flags));
 }
 
-LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_destroy(size_t attributes) {
-    posix_spawnattr_t *pointer = (posix_spawnattr_t *)raw_pointer(attributes);
-    int result = posix_spawnattr_destroy(pointer);
-    free(pointer);
-    return raw_status(result);
+LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_destroy(b_lean_obj_arg attributes) {
+    return close_handle(attributes, ATTRIBUTES);
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_signal_set_init(void) {
-    sigset_t *signal_set = calloc(1, sizeof(*signal_set));
-    return signal_set == NULL
-        ? raw_sys_error(errno)
-        : raw_sys_ok(lean_box_usize(raw_handle(signal_set)));
+    struct native_handle *handle = new_handle();
+    if (handle == NULL) {
+        return raw_sys_error(errno);
+    }
+    int result = sigemptyset(&handle->signals);
+    return wrap_handle(handle, SIGNAL_SET, result == -1 ? errno : 0);
 }
 
-LEAN_EXPORT lean_obj_res lean_process_guard_signal_set_empty(size_t signal_set) {
-    int result = sigemptyset((sigset_t *)raw_pointer(signal_set));
-    return result == -1 ? raw_sys_error(errno) : raw_sys_ok_unit();
+LEAN_EXPORT lean_obj_res lean_process_guard_signal_set_empty(b_lean_obj_arg signal_set) {
+    struct native_handle *handle = lock_handle(signal_set, SIGNAL_SET);
+    if (handle == NULL) {
+        return raw_sys_error(EINVAL);
+    }
+    int result = sigemptyset(&handle->signals);
+    return unlock_status(handle, result == -1 ? errno : 0);
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_signal_set_add(
-    size_t signal_set,
+    b_lean_obj_arg signal_set,
     uint32_t signal
 ) {
-    int result = sigaddset(
-        (sigset_t *)raw_pointer(signal_set),
-        (int)(int32_t)signal
-    );
-    return result == -1 ? raw_sys_error(errno) : raw_sys_ok_unit();
+    struct native_handle *handle = lock_handle(signal_set, SIGNAL_SET);
+    if (handle == NULL) {
+        return raw_sys_error(EINVAL);
+    }
+    int result = sigaddset(&handle->signals, (int)(int32_t)signal);
+    return unlock_status(handle, result == -1 ? errno : 0);
+}
+
+LEAN_EXPORT lean_obj_res lean_process_guard_signal_set_destroy(b_lean_obj_arg signal_set) {
+    return close_handle(signal_set, SIGNAL_SET);
+}
+
+/* Borrow strings only for the duration of the call borrowing the Lean array. */
+static char **cstring_vector(b_lean_obj_arg array) {
+    size_t count = lean_array_size(array);
+    if (count >= SIZE_MAX / sizeof(char *)) {
+        errno = EOVERFLOW;
+        return NULL;
+    }
+    char **vector = malloc((count + 1) * sizeof(*vector));
+    if (vector != NULL) {
+        for (size_t i = 0; i < count; i++) {
+            vector[i] = (char *)lean_string_cstr(lean_array_get_core(array, i));
+        }
+        vector[count] = NULL;
+    }
+    return vector;
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_posix_spawnp_raw(
     b_lean_obj_arg file,
-    size_t actions,
-    size_t attributes,
-    size_t arguments,
-    size_t environment,
-    b_lean_obj_arg borrowed_arguments,
-    b_lean_obj_arg borrowed_environment
+    b_lean_obj_arg actions,
+    b_lean_obj_arg attributes,
+    b_lean_obj_arg arguments,
+    b_lean_obj_arg environment
 ) {
-    (void)borrowed_arguments;
-    (void)borrowed_environment;
+    if (lean_array_size(arguments) == 0) {
+        return raw_sys_error(EINVAL);
+    }
+    struct native_handle *files = lock_handle(actions, FILE_ACTIONS);
+    if (files == NULL) {
+        return raw_sys_error(EINVAL);
+    }
+    struct native_handle *attrs = lock_handle(attributes, ATTRIBUTES);
+    if (attrs == NULL) {
+        return unlock_status(files, EINVAL);
+    }
+    char **argv = cstring_vector(arguments);
+    char **envp = argv == NULL ? NULL : cstring_vector(environment);
     pid_t pid;
-    int result = posix_spawnp(
-        &pid,
-        lean_string_cstr(file),
-        (const posix_spawn_file_actions_t *)raw_pointer(actions),
-        (const posix_spawnattr_t *)raw_pointer(attributes),
-        (char *const *)raw_pointer(arguments),
-        (char *const *)raw_pointer(environment)
+    int result = envp == NULL ? errno : posix_spawnp(
+        &pid, lean_string_cstr(file), &files->actions, &attrs->attributes, argv, envp
     );
+    free(envp);
+    free(argv);
+    pthread_mutex_unlock(&attrs->mutex);
+    pthread_mutex_unlock(&files->mutex);
     return result == 0
         ? raw_sys_ok(lean_box_uint32((uint32_t)pid))
         : raw_sys_error(result);
@@ -881,11 +1045,17 @@ LEAN_EXPORT lean_obj_res lean_process_guard_posix_spawnp_raw(
 
 LEAN_EXPORT lean_obj_res lean_process_guard_execvp_raw(
     b_lean_obj_arg file,
-    size_t arguments,
-    b_lean_obj_arg borrowed_arguments
+    b_lean_obj_arg arguments
 ) {
-    (void)borrowed_arguments;
-    char **vector = (char **)raw_pointer(arguments);
-    execvp(lean_string_cstr(file), vector);
-    return raw_sys_error(errno);
+    if (lean_array_size(arguments) == 0) {
+        return raw_sys_error(EINVAL);
+    }
+    char **argv = cstring_vector(arguments);
+    if (argv == NULL) {
+        return raw_sys_error(errno);
+    }
+    execvp(lean_string_cstr(file), argv);
+    int status = errno;
+    free(argv);
+    return raw_sys_error(status);
 }

@@ -305,6 +305,7 @@ private structure ValidatedSpec where
   stderrSink : Option Sink
   stdoutEnd : Option (IO Unit)
   hooks : Hooks
+  stdinLock : Std.Mutex Unit
 
 private def absoluteNormalized (path : System.FilePath) : IO System.FilePath := do
   if path.isAbsolute then pure path.normalize
@@ -362,7 +363,9 @@ private def canonicalExecutable (path : System.FilePath) : IO (Except Error Syst
         | .ok true => pure (.ok canonical)
     catch _ => pure (.error (.executableUnavailable path.toString))
 
-private def validate (spec : Spec) : IO (Except Error ValidatedSpec) := do
+private def validate (launcher : Launcher) (spec : Spec) : IO (Except Error ValidatedSpec) := do
+  if (← launcher.client.snapshot).phase == .terminal then
+    return .error (.process "validate guard client" (toString Guard.Client.Error.closed))
   match validateCommand spec.command with
   | .error error => pure (.error error)
   | .ok () =>
@@ -401,6 +404,7 @@ private def validate (spec : Spec) : IO (Except Error ValidatedSpec) := do
                                     stderrSink := spec.stderrSink,
                                     stdoutEnd := spec.stdoutEnd,
                                     hooks := spec.hooks
+                                    stdinLock := ← Std.Mutex.new ()
                                   })
           | .error error, _, _, _ | _, .error error, _, _ |
               _, _, .error error, _ | _, _, _, .error error => pure (.error error)
@@ -868,11 +872,35 @@ inductive Operation : Type → Type where
       Operation (Except IO.Error (Option UInt32))
   | kill (pid : UInt32) : Operation (SysResult Unit)
 
+/-- One poll never blocks or spins. EINTR and nonterminal notifications
+leave an empty cache and the same observer can try again. -/
+def pollResult : SysResult (Option WaitStatus) → Except IO.Error (Option UInt32)
+  | .ok status => .ok (status.map waitStatusExitCode)
+  | .error error =>
+      match waitFailure (error == Errno.interrupted) with
+      | .waitInterrupted => .ok none
+      | _ => .error (.otherError error (strerror error))
+
+theorem interrupted_wait_retries (state : State) :
+    pollResult (.error Errno.interrupted) = .ok none ∧
+    step state (waitFailure (Errno.interrupted == Errno.interrupted)) = ⟨state, .retryWait⟩ := by
+  simp only [pollResult, beq_self_eq_true]
+  exact ⟨rfl, rfl⟩
+
+/-- Only a terminal status can return a code. Keep the exclusive wait right
+through interruptions and traced stops without touching the supervisor. -/
+private def waitForExit (pid : Pid) : IO (Except IO.Error UInt32) := do
+  repeat
+    match pollResult (← waitPidOnce pid true) with
+    | .error error => return .error error
+    | .ok none => continue
+    | .ok (some code) => return .ok code
+
 def invoke : {α : Type} → Operation α → IO α
   | _, .wait child => do
-      try pure (.ok (← child.wait)) catch error => pure (.error error)
+      try waitForExit child.pid catch error => pure (.error error)
   | _, .poll child => do
-      try pure (.ok (← child.tryWait)) catch error => pure (.error error)
+      try pure (pollResult (← waitPidNoHang child.pid)) catch error => pure (.error error)
   | _, .kill pid => signalProcess pid .kill
 
 def waitProgram (child : IO.Process.Child config) : Program Operation (Except IO.Error UInt32) :=
@@ -1012,7 +1040,7 @@ inductive ReleaseOperation : Type → Type where
   | take (child : IO.Process.Child PipedConfig) :
       ReleaseOperation (Except IO.Error {pair : IO.FS.Handle × IO.Process.Child ClosedStdinConfig //
         Transferred pair.2 pair.1})
-  | close (flush : Bool) (child : IO.Process.Child ClosedStdinConfig) (stdin : IO.FS.Handle)
+  | close (child : IO.Process.Child ClosedStdinConfig) (stdin : IO.FS.Handle)
       (transferred : Transferred child stdin) : ReleaseOperation (SysResult (Receipt child.pid))
 
 def publishRelease (child : IO.Process.Child ClosedStdinConfig) (receipt : Receipt child.pid) :
@@ -1023,7 +1051,7 @@ def publishRelease (child : IO.Process.Child ClosedStdinConfig) (receipt : Recei
 def finishRelease (child : IO.Process.Child ClosedStdinConfig) (stdin : IO.FS.Handle)
     (transferred : Transferred child stdin) (action : String) :
     Program ReleaseOperation (Except Error Release) :=
-  .call (.close false child stdin transferred) fun result =>
+  .call (.close child stdin transferred) fun result =>
     match result with
     | .ok receipt => publishRelease child receipt
     | .error error => .done (.error (.process action (strerror error)))
@@ -1047,7 +1075,7 @@ def releaseProgram (action : String) : Program ReleaseOperation (Except Error Re
 
 def finishInput (child : IO.Process.Child ClosedStdinConfig) (stdin : IO.FS.Handle)
     (transferred : Transferred child stdin) (action : String) : Program ReleaseOperation (Except Error Unit) :=
-  .call (.close true child stdin transferred) fun result =>
+  .call (.close child stdin transferred) fun result =>
     match result with
     | .error error => .done (.error (.process action (strerror error)))
     | .ok receipt => .call (.retain (some (.stdinClosed child receipt))) fun () => .done (.ok ())
@@ -1065,10 +1093,6 @@ def closeInputProgram (action : String) : Program ReleaseOperation (Except Error
         .call (.retain (some (.stdinClosePending taken.val.2 taken.val.1 taken.property))) fun () =>
           finishInput taken.val.2 taken.val.1 taken.property action
 
-/-- Only caller-requested half-close can block on buffered input. -/
-def closeEndpoint (closeHandle : IO.FS.Handle → IO (SysResult Unit)) (flush : Bool) :=
-  if flush then flushAndCloseWriteHandle closeHandle else closeHandle
-
 def invokeRelease (released : Std.Mutex (Option Release))
     (closeHandle : IO.FS.Handle → IO (SysResult Unit)) :
     {α : Type} → ReleaseOperation α → Std.AtomicT (Option ChildState) IO α
@@ -1077,8 +1101,8 @@ def invokeRelease (released : Std.Mutex (Option Release))
   | _, .publish release => released.atomically do set (some release)
   | _, .retain child => set child
   | _, .take child => takeChecked child
-  | _, .close flush child stdin transferred =>
-      closeChecked (closeEndpoint closeHandle flush) child stdin transferred
+  | _, .close child stdin transferred =>
+      closeChecked closeHandle child stdin transferred
 
 def releaseCached (released : Std.Mutex (Option Release))
     (closeHandle : IO.FS.Handle → IO (SysResult Unit)) (action : String) :
@@ -1095,8 +1119,6 @@ def releaseChecked
     (released : Std.Mutex (Option Release))
     (closeHandle : IO.FS.Handle → IO (SysResult Unit)) (action : String) :
     IO (Except Error Release) := do
-  -- An explicit write or half-close may still be blocked on a descendant.
-  -- Never hold up another termination attempt waiting for that writer.
   let result ← children.tryAtomically do
     try StdinEffects.releaseCached released closeHandle action
     catch error => pure (.error (.process action (toString error)))
@@ -2310,6 +2332,7 @@ structure Handle where
   private drainTimeoutMs : Nat
   private supervisor : Std.Mutex State
   private operation : Std.Mutex OperationState
+  private stdinLock : Std.Mutex Unit
 
 namespace Handle
 
@@ -2369,8 +2392,10 @@ def ChildCell (handle : Handle) (property : Std.Mutex (Option StdinEffects.Child
 /-- Write raw bytes to the managed command's still-piped stdin. -/
 def writeStdin (handle : Handle) (bytes : ByteArray) (flush : Bool := true) :
     IO (Except Error Unit) :=
-  handle.child.atomically do
-    match ← get with
+  handle.stdinLock.atomically do
+    -- The stdin lock excludes half-close and retirement throughout the
+    -- blocking write. Root observation only needs the short child snapshot.
+    match ← handle.child? with
     | none => pure (.error (.process "write stdin" "managed process is already complete"))
     | some (.stdinClosePending _ _ _) =>
         pure (.error (.process "write stdin" "managed process stdin close is pending"))
@@ -2383,15 +2408,31 @@ def writeStdin (handle : Handle) (bytes : ByteArray) (flush : Bool := true) :
           pure (.ok ())
         catch error => pure (.error (.process "write stdin" (toString error)))
 
+private def flushInput (handle : Handle) : IO (Except Error Unit) := do
+  try
+    match ← handle.child? with
+    | some (.piped child) => child.stdin.flush
+    | some (.stdinClosePending _ stdin _) => stdin.flush
+    | _ => pure ()
+    pure (.ok ())
+  catch error => pure (.error (.process "close stdin" (toString error)))
+
+private def closeInput (handle : Handle) : IO (Except Error Unit) := do
+  -- Flush outside the child cell. Still retire the endpoint if the reader
+  -- disappeared, preserving the first failure for the caller.
+  let flushed ← handle.flushInput
+  let closed ← handle.child.atomically do
+    try StdinEffects.closeInput handle.childRelease handle.closeStdinHandle "close stdin"
+    catch error => pure (.error (.process "close stdin" (toString error)))
+  pure (flushed *> closed)
+
 /--
 Flush buffered input and half-close the managed command's stdin while retaining
 stdout/stderr and child custody. Repeated closes are idempotent. Later writes
 are rejected.
 -/
-def closeStdin (handle : Handle) : IO (Except Error Unit) := do
-  handle.child.atomically do
-    try StdinEffects.closeInput handle.childRelease handle.closeStdinHandle "close stdin"
-    catch error => pure (.error (.process "close stdin" (toString error)))
+def closeStdin (handle : Handle) : IO (Except Error Unit) :=
+  handle.stdinLock.atomically (liftM handle.closeInput)
 
 /--
 Discharge post-wait child-handle ownership explicitly.  In particular, a
@@ -2399,9 +2440,12 @@ caller need not have half-closed stdin before natural exit.  A failed native
 half-close retains the exact Handle in `stdinClosePending`, because failure may
 have preceded descriptor replacement. A bare fd number cannot safely be retried.
 -/
-private def releaseExitedChildHandles (handle : Handle) : IO (Except Error ChildRelease) :=
-  StdinEffects.releaseChecked handle.child handle.childRelease
-    handle.closeStdinHandle "close exited child stdin"
+private def releaseExitedChildHandles (handle : Handle) : IO (Except Error ChildRelease) := do
+  -- A failed KILL can leave the reader alive. Never wait for a writer
+  -- while holding the settlement lock needed for another termination.
+  let result ← handle.stdinLock.tryAtomically (liftM (StdinEffects.releaseChecked
+    handle.child handle.childRelease handle.closeStdinHandle "close exited child stdin"))
+  pure (result.getD (.error (.process "close exited child stdin" "stdin is busy")))
 
 private def ensureRootExitObserved (handle : Handle) : IO (Except Error Unit) := do
   let state ← handle.snapshot
@@ -3144,7 +3188,7 @@ private def completePostSpawnLaunch
                   pure (.ok (.mk owner.resources.child owner.resources.childRelease owner.resources.rootExitObserved registration
                     owner.resources.stdoutLog owner.resources.stderrLog stdoutPump stderrPump
                     runtimeOwner owner.resources.closeStdinHandle spec.drainTimeoutMs
-                    supervisor (← Std.Mutex.new OperationState.live)))
+                    supervisor (← Std.Mutex.new OperationState.live) spec.stdinLock))
 
 def LaunchCleanupOwner.CompletesPostSpawn (semantics : Process.Effect.MonadSemantics IO world)
     (owner : LaunchCleanupOwner) (launcher : Launcher) (child : IO.Process.Child PipedConfig) (readyName : String)
@@ -3443,7 +3487,7 @@ def Launcher.launch
     IO (Except LaunchError Handle) := do
   let validated : Except LaunchError ValidatedSpec ←
     try
-      match ← validate spec with
+      match ← validate launcher spec with
       | .error error =>
           pure (Except.error (LaunchError.definitive error))
       | .ok validated => pure (Except.ok validated)

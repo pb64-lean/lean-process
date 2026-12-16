@@ -64,7 +64,7 @@ private def program (launcher : Launcher) (spec : ValidatedSpec) (child : IO.Pro
             | .ok registration => .call .allocate fun operation =>
               .done (.ok (.mk owner.resources.child owner.resources.childRelease owner.resources.rootExitObserved registration
                 owner.resources.stdoutLog owner.resources.stderrLog stdout stderr owner.resources.runtimeDirectory
-                owner.resources.closeStdinHandle spec.drainTimeoutMs owner.resources.supervisor operation))
+                owner.resources.closeStdinHandle spec.drainTimeoutMs owner.resources.supervisor operation spec.stdinLock))
 
 private theorem program_is_original (launcher : Launcher) (spec : ValidatedSpec) (child : IO.Process.Child PipedConfig)
     (owner : LaunchCleanupOwner) (name : String) (stdout : PumpEffects.Worker .stdout) (stderr : PumpEffects.Worker .stderr) :

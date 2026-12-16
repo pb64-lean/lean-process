@@ -405,7 +405,7 @@ theorem initialized_ready_has_epochs (io : MonadSemantics IO world) (partialIO :
     ∃ count, client.descriptor = descriptor ∧
       ReadyHistory io client.descriptor interference (initialized, ProtocolState.initial) count (current, state) ∧
       state.issued = count ∧ state.settled = count := by
-  obtain ⟨same, allocated, initial, fresh⟩ :=
+  obtain ⟨same, _, _, allocated, initial, fresh⟩ :=
     ChannelEpoch.client_initializes_protocol io memory allocation descriptor before initialized client created
   have history := native.observed allocated sourceScope contents
   obtain ⟨count, epochs⟩ := ready_execution_has_epochs io partialIO runtime partialRuntime memory partialMemory

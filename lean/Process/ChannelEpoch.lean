@@ -3,7 +3,9 @@ module
 public import Process.Channel
 public import Process.Memory
 public import ProcessGuard.ControlEffects
+import all Init.System.ST
 import all Process.Guard.Client
+import all ProcessGuard.Posix
 import all ProcessGuard.Replies
 import all Process.Ownership
 
@@ -14,20 +16,106 @@ namespace Process.ChannelEpoch
 open Process.Effect Process.Guard.Client Process.Guard.Client.Client
 open ProcessGuard ProcessGuard.Posix
 
+-- IO's throw is definitionally a throw at Empty followed by elimination.
+-- Bind inversion therefore rules out a return without any extra IO laws.
+private theorem throw_no_return (semantics : MonadSemantics IO world)
+    (error : IO.Error) (before after : world) (value : α)
+    (execution : semantics.execute (throw error) before value after) : False := by
+  have raised : semantics.execute ((throw error : IO Empty) >>= fun e => e.elim) before value after :=
+    execution
+  obtain ⟨_, impossible, _⟩ := semantics.bind_inv raised
+  exact impossible.elim
+
+/-- The production continuation after the descriptor flag operation. -/
+def FinishesAdoption (semantics : MonadSemantics IO world)
+    (descriptor : Fd) (protection : SysResult Unit) (before : world) (client : Client) (after : world) : Prop :=
+  semantics.execute (Client.finishAdoption descriptor protection) before client after
+
+/-- Only successful protection can reach the fresh allocation. The mutex
+creation spans this entire continuation, starting at the flag operation's
+return and ending at the public client's return. -/
+theorem finish_adoption_initializes_protocol (semantics : MonadSemantics IO world)
+    (memory : Memory.Boundary ProtocolState world semantics)
+    (allocation : Memory.AllocationBoundary ProtocolState world semantics memory)
+    (descriptor : Fd) (protection : SysResult Unit) (before after : world) (client : Client)
+    (execution : FinishesAdoption semantics descriptor protection before client after) :
+    protection = .ok () ∧ client.descriptor = descriptor ∧ client.ProtocolCell (fun mutex =>
+      semantics.execute (liftM (Std.Mutex.new ProtocolState.initial)) before mutex after ∧
+      memory.contents mutex after ProtocolState.initial ∧
+      ∀ previous, ¬ memory.contents mutex before previous) := by
+  unfold FinishesAdoption Client.finishAdoption at execution
+  cases protection with
+  | error error =>
+    dsimp only at execution
+    split at execution
+    · exact False.elim (throw_no_return _ _ _ _ _ execution)
+    obtain ⟨_, _, _, thrown⟩ := semantics.bind_inv execution
+    exact False.elim (throw_no_return _ _ _ _ _ thrown)
+  | ok _ =>
+    obtain ⟨allocatedAt, mutex, created, returned⟩ := semantics.bind_inv execution
+    obtain ⟨same, unchanged⟩ := semantics.pure_inv returned
+    cases same
+    cases unchanged
+    exact ⟨rfl, rfl, created, allocation.initialized created, allocation.fresh created⟩
+
+/-- Descriptor setup and mutex allocation are consecutive actual IO actions.
+The world can record changes to descriptor flags independently of the cell. -/
 theorem client_initializes_protocol (semantics : MonadSemantics IO world)
     (memory : Memory.Boundary ProtocolState world semantics)
     (allocation : Memory.AllocationBoundary ProtocolState world semantics memory)
     (descriptor : Fd) (before after : world) (client : Client)
     (execution : semantics.execute (Client.ofDescriptor descriptor) before client after) :
     client.descriptor = descriptor ∧ client.ProtocolCell (fun mutex =>
+      ∃ prepared, semantics.execute (Posix.setCloseOnExec descriptor) before (.ok ()) prepared ∧
+        semantics.execute (liftM (Std.Mutex.new ProtocolState.initial)) prepared mutex after ∧
+        memory.contents mutex after ProtocolState.initial ∧
+        ∀ previous, ¬ memory.contents mutex prepared previous) := by
+  obtain ⟨prepared, protection, checked, initialized⟩ := semantics.bind_inv execution
+  obtain ⟨rfl, same, allocated⟩ := finish_adoption_initializes_protocol semantics memory allocation descriptor
+    protection prepared after client initialized
+  exact ⟨same, prepared, checked, allocated⟩
+
+/-- Successful protection preserves the other flags on the adopted descriptor. -/
+theorem close_on_exec_uses_descriptor_flags (semantics : MonadSemantics IO world)
+    (descriptor : Fd) (before after : world)
+    (protectedFd : semantics.execute (Posix.setCloseOnExec descriptor) before (.ok ()) after) :
+    ∃ readAt flags result,
+      semantics.execute (Native.fcntlGetRaw descriptor Constants.fGetFd) before (.ok flags) readAt ∧
+      semantics.execute (Native.fcntlSetRaw descriptor Constants.fSetFd (flags ||| Constants.fdCloexec))
+        readAt (.ok result) after := by
+  obtain ⟨readAt, read, got, rest⟩ := semantics.bind_inv protectedFd
+  cases read with
+  | error _ =>
+    obtain ⟨impossible, _⟩ := semantics.pure_inv rest
+    cases impossible
+  | ok flags =>
+    obtain ⟨writtenAt, written, set, returned⟩ := semantics.bind_inv rest
+    obtain ⟨result, rfl⟩ := semantics.pure_inv returned
+    cases written with
+    | error _ => cases result
+    | ok value => exact ⟨readAt, flags, value, got, set⟩
+
+/-- In a projection that omits descriptor flags, the mutex allocation
+spans the entire adoption in the projected world. -/
+theorem client_initializes_protocol_projected (semantics : MonadSemantics IO world)
+    (memory : Memory.Boundary ProtocolState world semantics)
+    (allocation : Memory.AllocationBoundary ProtocolState world semantics memory)
+    (descriptor : Fd) (before after : world) (client : Client)
+    (execution : semantics.execute (Client.ofDescriptor descriptor) before client after)
+    (flagsUnobserved : ∀ readAt flags result prepared,
+      semantics.execute (Native.fcntlGetRaw descriptor Constants.fGetFd) before (.ok flags) readAt →
+      semantics.execute (Native.fcntlSetRaw descriptor Constants.fSetFd (flags ||| Constants.fdCloexec))
+        readAt (.ok result) prepared → prepared = before) :
+    client.descriptor = descriptor ∧ client.ProtocolCell (fun mutex =>
       semantics.execute (liftM (Std.Mutex.new ProtocolState.initial)) before mutex after ∧
       memory.contents mutex after ProtocolState.initial ∧
       ∀ previous, ¬ memory.contents mutex before previous) := by
-  obtain ⟨allocatedAt, mutex, created, returned⟩ := semantics.bind_inv execution
-  obtain ⟨same, unchanged⟩ := semantics.pure_inv returned
-  cases same
-  cases unchanged
-  exact ⟨rfl, created, allocation.initialized created, allocation.fresh created⟩
+  obtain ⟨same, prepared, protectedFd, initialized⟩ :=
+    client_initializes_protocol semantics memory allocation descriptor before after client execution
+  obtain ⟨readAt, flags, result, got, set⟩ :=
+    close_on_exec_uses_descriptor_flags semantics descriptor before prepared protectedFd
+  cases flagsUnobserved readAt flags result prepared got set
+  exact ⟨same, initialized⟩
 
 theorem frame_run_has_native_history (semantics : MonadSemantics IO world)
     (descriptor : Fd) (state : ControlEffects.State daemonPid) (bytes : ByteArray)

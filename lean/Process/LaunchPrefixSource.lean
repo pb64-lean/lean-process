@@ -368,19 +368,19 @@ theorem core_prefix (io : MonadSemantics IO world) (partialIO : PrefixSemantics 
                                                       (fun _ => Except.error (LaunchError.retained error sourceOwner)) completedAt after returned
                                                     exact .inr (reached middle worked (TailPrefix.after_trace io partialIO sourceOwner middle completedAt after tail remaining))
 
-private def validatePublic (spec : Spec) : IO (Except LaunchError ValidatedSpec) := do
+private def validatePublic (launcher : Launcher) (spec : Spec) : IO (Except LaunchError ValidatedSpec) := do
   try
-    match ← validate spec with
+    match ← validate launcher spec with
     | .error error => pure (.error (.definitive error))
     | .ok validated => pure (.ok validated)
   catch exception => pure (.error (.definitive (.process "prepare child-host launch" (toString exception))))
 
 def BeforeCore (io : MonadSemantics IO world) (partialIO : PrefixSemantics IO io)
-    (spec : Spec) (before after : world) : Prop :=
-  partialIO.progress (validatePublic spec) before after ∨
-    (∃ error, io.execute (validatePublic spec) before (.error error) after) ∨
+    (launcher : Launcher) (spec : Spec) (before after : world) : Prop :=
+  partialIO.progress (validatePublic launcher spec) before after ∨
+    (∃ error, io.execute (validatePublic launcher spec) before (.error error) after) ∨
     ∃ validated allocatedBefore,
-      io.execute (validatePublic spec) before (.ok validated) allocatedBefore ∧
+      io.execute (validatePublic launcher spec) before (.ok validated) allocatedBefore ∧
         partialIO.progress (IO.mkRef (none : Option LaunchCleanupOwner)) allocatedBefore after
 
 private inductive PublicTailOperation : Type → Type where
@@ -434,7 +434,7 @@ private theorem public_tail_handler (io : MonadSemantics IO world) (partialIO : 
 def ReachedCore (io : MonadSemantics IO world) (partialIO : PrefixSemantics IO io)
     (launcher : Launcher) (spec : Spec) (before after : world) : Prop :=
   ∃ (validated : ValidatedSpec) (allocatedBefore coreBefore coreAfter : world) (reference : IO.Ref (Option LaunchCleanupOwner)),
-    io.execute (validatePublic spec) before (.ok validated) allocatedBefore ∧
+    io.execute (validatePublic launcher spec) before (.ok validated) allocatedBefore ∧
       io.execute (IO.mkRef (none : Option LaunchCleanupOwner)) allocatedBefore reference coreBefore ∧
       partialIO.progress (launchValidatedCore launcher validated reference) coreBefore coreAfter ∧
       PublicTailPrefix io partialIO coreAfter after
@@ -444,7 +444,7 @@ theorem launch_prefix (io : MonadSemantics IO world) (partialIO : PrefixSemantic
     (exceptions : ExceptionBoundary IO io) (catching : PrefixCatchBoundary IO io partialIO exceptions)
     (launcher : Launcher) (spec : Spec) (before after : world)
     (progressed : partialIO.progress (launcher.launch spec) before after) :
-    BeforeCore io partialIO spec before after ∨ ReachedCore io partialIO launcher spec before after := by
+    BeforeCore io partialIO launcher spec before after ∨ ReachedCore io partialIO launcher spec before after := by
   rcases partialIO.bind_inv progressed with active | ⟨validatedAt, validated, checked, continued⟩
   · exact .inl (.inl active)
   · cases validated with
@@ -466,7 +466,7 @@ theorem launch_prefix_core_source (io : MonadSemantics IO world) (partialIO : Pr
     (exceptions : ExceptionBoundary IO io) (catching : PrefixCatchBoundary IO io partialIO exceptions)
     (returnedCatch : CatchBoundary IO io) (launcher : Launcher) (spec : Spec) (before after : world)
     (progressed : partialIO.progress (launcher.launch spec) before after) :
-    BeforeCore io partialIO spec before after ∨
+    BeforeCore io partialIO launcher spec before after ∨
       ∃ allocatedBefore coreBefore coreAfter reference,
         io.execute (IO.mkRef (none : Option LaunchCleanupOwner)) allocatedBefore reference coreBefore ∧
         PublicTailPrefix io partialIO coreAfter after ∧

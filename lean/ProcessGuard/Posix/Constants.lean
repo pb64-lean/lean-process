@@ -20,6 +20,7 @@ def enoent : UInt32 := 2
 def esrch : UInt32 := 3
 def eintr : UInt32 := 4
 def eio : UInt32 := 5
+def ebadf : UInt32 := 9
 def echild : UInt32 := 10
 def eacces : UInt32 := 13
 def eagain : UInt32 := if darwin then 35 else 11

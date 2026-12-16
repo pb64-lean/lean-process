@@ -146,12 +146,14 @@ inductive Command where
   | groupAbsenceAndCustodyReleaseAcknowledged
   | pumpsDrained
   | registrationCloseAcknowledged
+  | waitInterrupted
   | uncertainty
 deriving BEq, DecidableEq, Repr
 
 inductive Decision where
   | advanced
   | forbidden
+  | retryWait
   | uncertaintyRetained
 deriving BEq, DecidableEq, Repr
 
@@ -187,9 +189,15 @@ private def advance (state : State) (command : Command) : Option State :=
         ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
   | _, _ => none
 
-/-- Apply one supervisor observation; uncertainty freezes normal advancement. -/
+/-- A wait interrupted before returning a status leaves the wait right intact. -/
+def waitFailure (interrupted : Bool) : Command :=
+  if interrupted then .waitInterrupted else .uncertainty
+
+/-- Apply one supervisor observation. Uncertainty freezes normal advancement. -/
 def step (state : State) (command : Command) : Transition :=
-  if command == .uncertainty then
+  if command == .waitInterrupted then
+    ⟨state, .retryWait⟩
+  else if command == .uncertainty then
     ⟨{ state with uncertain := true }, .uncertaintyRetained⟩
   else if state.uncertain then
     ⟨state, .forbidden⟩
@@ -198,11 +206,17 @@ def step (state : State) (command : Command) : Transition :=
     | some next => ⟨next, .advanced⟩
     | none => ⟨state, .forbidden⟩
 
+theorem interrupted_wait_preserves_custody (state : State) :
+    (step state (waitFailure true)).decision = .retryWait ∧
+    (step state (waitFailure true)).state = state ∧
+    step (step state (waitFailure true)).state .rootExitObserved = step state .rootExitObserved :=
+  ⟨rfl, rfl, rfl⟩
+
 theorem uncertainty_is_monotone (state : State) (command : Command) :
     state.uncertain = true → (step state command).state.uncertain = true := by
   intro uncertain
   simp only [step]
-  split <;> simp_all
+  split <;> simp_all <;> split <;> simp_all
 
 theorem step_preserves_gate_release_invariant
     (state : State) (command : Command) :

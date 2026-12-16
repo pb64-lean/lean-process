@@ -218,9 +218,20 @@ structure Client where
 
 namespace Client
 
-/-- Construct an owning client around a full-duplex descriptor. -/
+private def finishAdoption (descriptor : Fd) (protection : SysResult Unit) : IO Client := do
+  match protection with
+  | .ok () => pure { descriptor, protocol := ← Std.Mutex.new ProtocolState.initial }
+  | .error error =>
+      -- EBADF means the slot was already empty. Never close a reused number.
+      unless error == Errno.badDescriptor do
+        discard <| Posix.closeLinuxConsumed descriptor
+      throw (.otherError error s!"protect guard control descriptor: {Posix.strerror error}")
+
+/-- Take exclusive ownership of a full-duplex descriptor. Set close-on-exec
+before publishing the client. Failure consumes the descriptor and throws the
+original protection error. -/
 def ofDescriptor (descriptor : Fd) : IO Client := do
-  pure { descriptor, protocol := ← Std.Mutex.new ProtocolState.initial }
+  finishAdoption descriptor (← Posix.setCloseOnExec descriptor)
 
 /-- Open the descriptor-zero capability installed by the native process guard. -/
 def fromInheritedStandardInput : IO (Except Error Client) := do
@@ -228,7 +239,11 @@ def fromInheritedStandardInput : IO (Except Error Client) := do
   let protocol ← IO.getEnv ProcessGuard.protocolEnvironmentVariable
   match validateInheritedChannel controlDescriptor protocol with
   | .error error => pure (.error (.configuration error))
-  | .ok descriptor => pure (.ok (← ofDescriptor descriptor))
+  | .ok descriptor =>
+      try pure (.ok (← ofDescriptor descriptor))
+      catch
+        | .otherError error _ => pure (.error (.transport error))
+        | exception => throw exception
 
 def snapshot (client : Client) : IO ProtocolState :=
   client.protocol.atomically get

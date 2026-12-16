@@ -52,6 +52,14 @@ The launcher secures both log files before spawning, authenticates child-host
 readiness and exact process identity, prepares tentative pidfd guard custody,
 revalidates identity, confirms custody, and only then releases the workload's
 one-byte execution gate. Tentative custody can be aborted but cannot signal.
+`Client.ofDescriptor` takes ownership of the control descriptor and sets
+close-on-exec before returning, including for nonstandard descriptor numbers.
+If protection fails, it closes the descriptor and throws the original error.
+
+Stdin writes and half-closes serialize independently of root observation.
+Managed waits retry interruptions and cache only terminal wait statuses.
+After root exit, cleanup can terminate a descendant that is holding a full
+stdin pipe open, allowing the blocked writer to return.
 
 Dedicated stdout/stderr pumps preserve raw bytes in their respective logs.
 Optional sink callbacks are finite caller-owned actions. Successful completion
@@ -98,6 +106,11 @@ The supervisor materializes opaque bootstrap bytes in its retained private
 directory. The default filename is `bootstrap`; callers may select a different
 single basename with `--bootstrap-name`. The library assigns no encoding or
 application schema to those bytes.
+The lifetime lock path may be relative or absolute. It must stay outside
+the credential directory and contain no symlink components. An existing
+lock must have just one hard link. The supervisor checks directory identities
+before creating the lock and protects the held inode during credential
+cleanup, including indefinite generation retention.
 
 ## Build and validation
 

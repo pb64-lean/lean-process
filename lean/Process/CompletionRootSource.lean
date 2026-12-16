@@ -479,13 +479,13 @@ private theorem retain_failure_prefix_preserves
             (by simpa only [same, StateKnown] using known) (by simpa only [same] using known) continued
 
 private theorem select_root_refines
-    (io : MonadSemantics IO ResourceState) (handle : Handle) (pid : UInt32) (identity : Nat)
-    (cacheRefines : ∀ before after observation, handle.ReadsCachedRoot io before observation after → Known pid identity after observation)
+    (io : MonadSemantics IO ResourceState) (handle : Handle) (P : ResourceState → RootEffects.Observation → Prop)
+    (cacheRefines : ∀ before after observation, handle.ReadsCachedRoot io before observation after → P after observation)
     (observed : Option (Except IO.Error RootEffects.Observation)) (before after : ResourceState)
     (root : RootEffects.Observation)
-    (known : ∀ root, observed = some (.ok root) → Known pid identity before root)
+    (known : ∀ root, observed = some (.ok root) → P before root)
     (execution : io.execute (handle.selectTerminationRoot observed) before (.ok root) after) :
-    Known pid identity after root := by
+    P after root := by
   cases observed with
   | none => exact cacheRefines before after root execution
   | some observed =>
@@ -559,7 +559,7 @@ theorem terminate_prefix_preserves
                       (prefixMemory.atomic.returned marked)
                     exact prefixMemory.atomic.pure_inv returned ▸ markedKnown
                 | ok root =>
-                  have known := select_root_refines io handle pid identity cacheRefines observed observedAt.1 selectedAt.1 root sampled selected
+                  have known := select_root_refines io handle (Known pid identity) cacheRefines observed observedAt.1 selectedAt.1 root sampled selected
                   exact publish_finish_prefix_preserves io memory partialIO prefixMemory native handle pid identity root selectedAt after
                     selectedKnown known continued
 
@@ -707,227 +707,292 @@ theorem initialized_contents_refine_reaping
 def FinishAction (handle : Handle) (root : RootEffects.Observation) (retained : Option Error) :
     Std.AtomicT OperationState IO (Except Error Completion) := handle.finishAndPublish root retained
 
-/-- Direct calls within one atomic activation, stopping at the selected callee's entry. -/
-structure EntryBoundary (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (handle : Handle) where
-  calls : {α : Type} → Std.AtomicT OperationState IO α → RootEffects.Observation → Option Error →
-    (ResourceState × OperationState) → (ResourceState × OperationState) → Prop
-  progress : ∀ {α} {action : Std.AtomicT OperationState IO α} {root retained before atCall},
-    calls action root retained before atCall → prefixMemory.atomic.progress action before atCall
-  bind_inv : ∀ {α β} {action : Std.AtomicT OperationState IO α} {next : α → Std.AtomicT OperationState IO β}
-    {root retained before atCall}, calls (action >>= next) root retained before atCall →
-      calls action root retained before atCall ∨
-        ∃ middle result, memory.atomic.execute action before result middle ∧ calls (next result) root retained middle atCall
-  pure_inv : ∀ {α} {value : α} {root retained before atCall}, ¬ calls (pure value) root retained before atCall
-  get_inv : ∀ {root retained before atCall}, ¬ calls get root retained before atCall
-  set_inv : ∀ {value : OperationState} {root retained before atCall}, ¬ calls (set value) root retained before atCall
-  lift_inv : ∀ {α} {action : IO α} {root retained before atCall}, ¬ calls (liftM action) root retained before atCall
-  finish_inv : ∀ {actualRoot actualRetained root retained before atCall},
-    calls (FinishAction handle actualRoot actualRetained) root retained before atCall →
-      actualRoot = root ∧ actualRetained = retained ∧ atCall = before
+/-- The control flow of a settlement writer. Keeping the call as syntax lets
+us stop at the callee's entry even when its implementation is itself a bind. -/
+inductive Body : Type → Type 1 where
+  | done (value : α) : Body α
+  | read (next : OperationState → Body α) : Body α
+  | write (value : OperationState) (next : Body α) : Body α
+  | lift (action : IO β) (next : β → Body α) : Body α
+  | finish (root : RootEffects.Observation) (retained : Option Error) : Body (Except Error Completion)
+  | map (action : Body α) (f : α → β) : Body β
 
-private theorem finish_entry_state
-    (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (handle : Handle) (entry : EntryBoundary io memory partialIO prefixMemory handle)
-    (actualRoot root : RootEffects.Observation) (actualRetained retained : Option Error)
-    (before atCall : ResourceState × OperationState)
-    (initial : before.2 = .exited actualRoot actualRetained)
-    (called : entry.calls (FinishAction handle actualRoot actualRetained) root retained before atCall) :
-    atCall.2 = .exited root retained := by
-  obtain ⟨sameRoot, sameRetained, sameWorld⟩ := entry.finish_inv called
-  simpa only [sameWorld, sameRoot, sameRetained] using initial
+def Body.run (handle : Handle) : Body α → Std.AtomicT OperationState IO α
+  | .done result => pure result
+  | .read next => do (next (← get)).run handle
+  | .write value next => do set value; next.run handle
+  | .lift action next => do (next (← action)).run handle
+  | .finish root retained => FinishAction handle root retained
+  | .map action f => do pure (f (← action.run handle))
 
-private theorem publish_entry_state
-    (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (handle : Handle) (entry : EntryBoundary io memory partialIO prefixMemory handle)
-    (actualRoot root : RootEffects.Observation) (retained : Option Error)
-    (before atCall : ResourceState × OperationState)
-    (called : entry.calls (do set (OperationState.exited actualRoot none); FinishAction handle actualRoot none)
-      root retained before atCall) : atCall.2 = .exited root retained := by
-  rcases entry.bind_inv called with writing | ⟨storedAt, ignored, stored, continued⟩
-  · exact False.elim (entry.set_inv writing)
-  · exact finish_entry_state io memory partialIO prefixMemory handle entry actualRoot root none retained storedAt atCall
-      (congrArg Prod.snd (memory.set_inv stored)) continued
+private def marked (handle : Handle) (value : α) : Body α :=
+  .lift (markUncertain handle.supervisor) fun _ => .done value
 
-private theorem marking_no_entry
-    (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (handle : Handle) (entry : EntryBoundary io memory partialIO prefixMemory handle)
-    {α : Type} (value : α) (root : RootEffects.Observation) (retained : Option Error)
-    (before atCall : ResourceState × OperationState)
-    (called : entry.calls (do markUncertain handle.supervisor; pure value) root retained before atCall) : False := by
-  rcases entry.bind_inv called with marking | ⟨_, _, _, returned⟩
-  · exact entry.lift_inv marking
-  · exact entry.pure_inv returned
+private def publish (root : RootEffects.Observation) (retained : Option Error := none) :
+    Body (Except Error Completion) :=
+  .write (.exited root retained) (.finish root retained)
 
-theorem await_entry_state
-    (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (handle : Handle) (entry : EntryBoundary io memory partialIO prefixMemory handle)
-    (expected root : RootEffects.Observation) (retained : Option Error) (before atCall : ResourceState × OperationState)
-    (called : entry.calls (Writer.invoke handle (.await expected)) root retained before atCall) :
-    atCall.2 = .exited root retained := by
-  rcases entry.bind_inv called with reading | ⟨readAt, state, read, continued⟩
-  · exact False.elim (entry.get_inv reading)
-  · obtain ⟨same, unchanged⟩ := memory.get_inv read
-    cases unchanged
+private def failedTermination (handle : Handle)
+    (observed : Option (Except IO.Error RootEffects.Observation)) (error : Error) : Body (Except Error Completion) :=
+  match observed with
+  | some (.ok root) =>
+      if error.cleanupRetryable then .write (.exited root none) (.done (.error error))
+      else publish root (some error)
+  | some (.error _) => marked handle (.error error)
+  | none => if error.cleanupRetryable then .done (.error error) else marked handle (.error error)
+
+def Writer.body (handle : Handle) : Writer α → Body α
+  | .await expected => .read fun state =>
+    match state with
+    | .terminal result => .done (Handle.replayTerminal "await" result)
+    | .exited root retained =>
+      if root = expected then .finish root retained else .done (.error (.process "await" "retained root exit changed"))
+    | .live => .lift handle.cachedRoot fun result =>
+      match result with
+      | .error error => marked handle (.error error)
+      | .ok root =>
+        if root = expected then publish root else .done (.error (.process "await" "cached root exit changed"))
+  | .poll => .read fun state =>
+    match state with
+    | .terminal result => .done ((Handle.replayTerminal "try await" result).map some)
+    | .exited root retained => .map (.finish root retained) (·.map some)
+    | .live => .lift handle.pollRoot fun result =>
+      match result with
+      | .error error => marked handle (.error (.process "poll child" (toString error)))
+      | .ok none => .done (.ok none)
+      | .ok (some root) => .write (.exited root none) (.map (.finish root none) (·.map some))
+  | .terminate => .read fun state =>
+    match state with
+    | .terminal result => .done (Handle.replayTerminal "terminate" result)
+    | .exited root retained => .finish root retained
+    | .live =>
+      .lift (IO.mkRef (none : Option (Except IO.Error RootEffects.Observation))) fun reference =>
+      .lift (handle.terminateIfLive reference) fun stopped =>
+      .lift (reference.get : IO (Option (Except IO.Error RootEffects.Observation))) fun observed =>
+        match fromRegistrar stopped with
+        | .error error => failedTermination handle observed error
+        | .ok () => .lift (handle.selectTerminationRoot observed) fun selected =>
+          match selected with
+          | .error error => marked handle (.error error)
+          | .ok root => publish root
+
+theorem Writer.run_body (handle : Handle) (writer : Writer α) :
+    (writer.body handle).run handle = writer.invoke handle := by
+  cases writer with
+  | await expected =>
+    unfold Writer.body Writer.invoke Handle.awaitBody
+    rw [Body.run]
+    congr 1
+    funext state
     cases state with
-    | terminal result => exact False.elim (entry.pure_inv continued)
-    | exited observed retainedError =>
-      dsimp only at continued
-      split at continued
-      · exact finish_entry_state io memory partialIO prefixMemory handle entry observed root retainedError retained before atCall same.symm continued
-      · exact False.elim (entry.pure_inv continued)
+    | terminal result => rfl
+    | exited root retained => dsimp only; split <;> rfl
     | live =>
-      rcases entry.bind_inv continued with readingCache | ⟨cachedAt, result, _, continued⟩
-      · exact False.elim (entry.lift_inv readingCache)
-      · cases result with
-        | error error => exact False.elim (marking_no_entry io memory partialIO prefixMemory handle entry _ root retained cachedAt atCall continued)
-        | ok observed =>
-          dsimp only at continued
-          split at continued
-          · exact publish_entry_state io memory partialIO prefixMemory handle entry observed root retained cachedAt atCall continued
-          · exact False.elim (entry.pure_inv continued)
-
-private theorem mapped_entry_state {α β : Type}
-    (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (handle : Handle) (entry : EntryBoundary io memory partialIO prefixMemory handle)
-    (action : Std.AtomicT OperationState IO α) (f : α → β) (root : RootEffects.Observation) (retained : Option Error)
-    (before atCall : ResourceState × OperationState)
-    (source : entry.calls action root retained before atCall → atCall.2 = .exited root retained)
-    (called : entry.calls (do pure (f (← action))) root retained before atCall) :
-    atCall.2 = .exited root retained := by
-  rcases entry.bind_inv called with running | ⟨_, _, _, returned⟩
-  · exact source running
-  · exact False.elim (entry.pure_inv returned)
-
-theorem try_await_entry_state
-    (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (handle : Handle) (entry : EntryBoundary io memory partialIO prefixMemory handle)
-    (root : RootEffects.Observation) (retained : Option Error) (before atCall : ResourceState × OperationState)
-    (called : entry.calls (Writer.invoke handle .poll) root retained before atCall) :
-    atCall.2 = .exited root retained := by
-  rcases entry.bind_inv called with reading | ⟨readAt, state, read, continued⟩
-  · exact False.elim (entry.get_inv reading)
-  · obtain ⟨same, unchanged⟩ := memory.get_inv read
-    cases unchanged
+      dsimp only [Body.run]
+      congr 1
+      funext result
+      cases result with
+      | error error => rfl
+      | ok root => dsimp only; split <;> rfl
+  | poll =>
+    unfold Writer.body Writer.invoke Handle.tryAwaitBody
+    rw [Body.run]
+    congr 1
+    funext state
     cases state with
-    | terminal result => exact False.elim (entry.pure_inv continued)
-    | exited observed retainedError =>
-      exact mapped_entry_state io memory partialIO prefixMemory handle entry _ _ root retained before atCall
-        (finish_entry_state io memory partialIO prefixMemory handle entry observed root retainedError retained before atCall same.symm) continued
+    | terminal result | exited => rfl
     | live =>
-      rcases entry.bind_inv continued with polling | ⟨polledAt, result, _, continued⟩
-      · exact False.elim (entry.lift_inv polling)
-      · cases result with
-        | error error => exact False.elim (marking_no_entry io memory partialIO prefixMemory handle entry _ root retained polledAt atCall continued)
-        | ok result =>
-          cases result with
-          | none => exact False.elim (entry.pure_inv continued)
-          | some observed =>
-            rcases entry.bind_inv continued with publishing | ⟨storedAt, ignored, stored, continued⟩
-            · exact False.elim (entry.set_inv publishing)
-            · exact mapped_entry_state io memory partialIO prefixMemory handle entry _ _ root retained storedAt atCall
-                (finish_entry_state io memory partialIO prefixMemory handle entry observed root none retained storedAt atCall
-                  (congrArg Prod.snd (memory.set_inv stored))) continued
-
-private theorem retain_failure_entry_state
-    (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (handle : Handle) (entry : EntryBoundary io memory partialIO prefixMemory handle)
-    (observed : Option (Except IO.Error RootEffects.Observation)) (error : Error)
-    (root : RootEffects.Observation) (retained : Option Error) (before atCall : ResourceState × OperationState)
-    (called : entry.calls (handle.retainTerminationFailure observed error) root retained before atCall) :
-    atCall.2 = .exited root retained := by
-  cases observed with
-  | none =>
-    dsimp only [Handle.retainTerminationFailure] at called
-    split at called
-    · exact False.elim (entry.pure_inv called)
-    · exact False.elim (marking_no_entry io memory partialIO prefixMemory handle entry _ root retained before atCall called)
-  | some observed =>
-    cases observed with
-    | error _ =>
-      exact False.elim (marking_no_entry io memory partialIO prefixMemory handle entry _ root retained before atCall called)
-    | ok observed =>
-      unfold Handle.retainTerminationFailure at called
-      dsimp only at called
-      split at called
-      · rcases entry.bind_inv called with publishing | ⟨_, _, _, returned⟩
-        · exact False.elim (entry.set_inv publishing)
-        · exact False.elim (entry.pure_inv returned)
-      · rcases entry.bind_inv called with publishing | ⟨storedAt, _, stored, continued⟩
-        · exact False.elim (entry.set_inv publishing)
-        · exact finish_entry_state io memory partialIO prefixMemory handle entry observed root (some error) retained storedAt atCall
-            (congrArg Prod.snd (memory.set_inv stored)) continued
-
-theorem terminate_entry_state
-    (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (handle : Handle) (entry : EntryBoundary io memory partialIO prefixMemory handle)
-    (root : RootEffects.Observation) (retained : Option Error) (before atCall : ResourceState × OperationState)
-    (called : entry.calls (Writer.invoke handle .terminate) root retained before atCall) :
-    atCall.2 = .exited root retained := by
-  rcases entry.bind_inv called with reading | ⟨readAt, state, read, continued⟩
-  · exact False.elim (entry.get_inv reading)
-  · obtain ⟨same, unchanged⟩ := memory.get_inv read
-    cases unchanged
+      dsimp only [Body.run]
+      congr 1
+      funext result
+      cases result with
+      | error error => rfl
+      | ok result => cases result <;> rfl
+  | terminate =>
+    unfold Writer.body Writer.invoke Handle.terminateBody
+    rw [Body.run]
+    congr 1
+    funext state
     cases state with
-    | terminal result => exact False.elim (entry.pure_inv continued)
-    | exited observed retainedError =>
-      exact finish_entry_state io memory partialIO prefixMemory handle entry observed root retainedError retained before atCall same.symm continued
+    | terminal result | exited => rfl
     | live =>
-      rcases entry.bind_inv continued with allocating | ⟨allocatedAt, reference, _, continued⟩
-      · exact False.elim (entry.lift_inv allocating)
-      · rcases entry.bind_inv continued with stopping | ⟨stoppedAt, stopped, _, continued⟩
-        · exact False.elim (entry.lift_inv stopping)
-        · rcases entry.bind_inv continued with reading | ⟨observedAt, observed, _, continued⟩
-          · exact False.elim (entry.lift_inv reading)
-          · cases stopped with
-            | error error =>
-              exact retain_failure_entry_state io memory partialIO prefixMemory handle entry observed (.registrar error) root retained
-                observedAt atCall continued
-            | ok ignored =>
-              rcases entry.bind_inv continued with selecting | ⟨selectedAt, selected, _, continued⟩
-              · exact False.elim (entry.lift_inv selecting)
-              · cases selected with
-                | error error => exact False.elim (marking_no_entry io memory partialIO prefixMemory handle entry _ root retained selectedAt atCall continued)
-                | ok observed => exact publish_entry_state io memory partialIO prefixMemory handle entry observed root retained selectedAt atCall continued
+      dsimp only [Body.run]
+      congr 1
+      funext reference
+      congr 1
+      funext stopped
+      congr 1
+      funext observed
+      cases stopped with
+      | error error =>
+        cases observed with
+        | none =>
+          dsimp only [fromRegistrar, Except.mapError, failedTermination, Handle.retainTerminationFailure]
+          split <;> rfl
+        | some observed =>
+          cases observed with
+          | error error => rfl
+          | ok root =>
+            dsimp only [fromRegistrar, Except.mapError, failedTermination, Handle.retainTerminationFailure]
+            split <;> rfl
+      | ok ignored =>
+        cases ignored
+        dsimp only [fromRegistrar, Except.mapError, Body.run]
+        congr 1
+        funext selected
+        cases selected <;> rfl
 
-theorem writer_entry_state
-    (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (handle : Handle) (entry : EntryBoundary io memory partialIO prefixMemory handle)
+/-- Exact finite execution up to the selected call. Reads and writes act
+on the locked cell. Every lifted action preceding the call must have returned. -/
+def Body.enters (io : MonadSemantics IO ResourceState) (root : RootEffects.Observation)
+    (retained : Option Error) (atCall : ResourceState × OperationState) :
+    Body α → ResourceState × OperationState → Prop
+  | .done _, _ => False
+  | .read next, before => (next before.2).enters io root retained atCall before
+  | .write value next, before => next.enters io root retained atCall (before.1, value)
+  | .lift action next, before => ∃ middle result, io.execute action before.1 result middle ∧
+      (next result).enters io root retained atCall (middle, before.2)
+  | .finish actual previous, before => actual = root ∧ previous = retained ∧ atCall = before
+  | .map action _, before => action.enters io root retained atCall before
+
+/-- Both the source and its interpretation are fixed by the selected writer. -/
+structure Entry (io : MonadSemantics IO ResourceState) (handle : Handle) (writer : Writer α)
+    (root : RootEffects.Observation) (retained : Option Error)
+    (before atCall : ResourceState × OperationState) : Prop where
+  source : (writer.body handle).run handle = writer.invoke handle
+  steps : (writer.body handle).enters io root retained atCall before
+
+/-- Resuming a retained normal exit immediately enters the real finish action. -/
+theorem normal_finish_entry (io : MonadSemantics IO ResourceState) (handle : Handle)
+    (root : RootEffects.Observation) (world : ResourceState) :
+    Entry io handle (.await root) root none (world, .exited root none) (world, .exited root none) := by
+  refine ⟨Writer.run_body handle _, ?_⟩
+  simp only [Writer.body, Body.enters, ↓reduceIte, and_self]
+
+/-- A fresh, matching cache read publishes the observation before entering cleanup. -/
+theorem live_finish_entry (io : MonadSemantics IO ResourceState) (handle : Handle)
+    (root : RootEffects.Observation) (before entered : ResourceState)
+    (read : handle.ReadsCachedRoot io before root entered) :
+    Entry io handle (.await root) root none (before, .live) (entered, .exited root none) := by
+  refine ⟨Writer.run_body handle _, entered, .ok root, read, ?_⟩
+  simp only [publish, Body.enters, ↓reduceIte, and_self]
+
+private theorem retained_entry {P : ResourceState → RootEffects.Observation → Prop}
+    {actual root : RootEffects.Observation} {previous retained : Option Error}
+    {world : ResourceState} {atCall : ResourceState × OperationState}
+    (known : P world actual)
+    (entered : actual = root ∧ previous = retained ∧ atCall = (world, .exited actual previous)) :
+    atCall.2 = .exited root retained ∧ P atCall.1 root := by
+  obtain ⟨rfl, rfl, rfl⟩ := entered
+  exact ⟨rfl, known⟩
+
+private theorem entry_projection
+    (io : MonadSemantics IO ResourceState) (handle : Handle) (P : ResourceState → RootEffects.Observation → Prop)
+    (cacheRefines : ∀ before after observation, handle.ReadsCachedRoot io before observation after → P after observation)
+    (pollRefines : ∀ before after observation, handle.PollsRoot io before observation after → P after observation)
+    (refRefines : ∀ reference before allocatedAt readAt after root,
+      io.execute (IO.mkRef (none : Option (Except IO.Error RootEffects.Observation))) before reference allocatedAt →
+      io.execute reference.get readAt (some (.ok root)) after → P after root)
     {α : Type} (writer : Writer α) (root : RootEffects.Observation) (retained : Option Error)
     (before atCall : ResourceState × OperationState)
-    (called : entry.calls (writer.invoke handle) root retained before atCall) :
-    atCall.2 = .exited root retained := by
+    (initial : ∀ actual previous, before.2 = .exited actual previous → P before.1 actual)
+    (called : Entry io handle writer root retained before atCall) :
+    atCall.2 = .exited root retained ∧ P atCall.1 root := by
+  obtain ⟨world, state⟩ := before
+  have steps := called.steps
   cases writer with
-  | await expected => exact await_entry_state io memory partialIO prefixMemory handle entry expected root retained before atCall called
-  | poll => exact try_await_entry_state io memory partialIO prefixMemory handle entry root retained before atCall called
-  | terminate => exact terminate_entry_state io memory partialIO prefixMemory handle entry root retained before atCall called
+  | await expected =>
+    cases state with
+    | terminal => exact False.elim steps
+    | exited actual previous =>
+      dsimp only [Writer.body, Body.enters] at steps
+      split at steps
+      · exact retained_entry (actual := actual) (previous := previous) (world := world) (initial actual previous rfl) steps
+      · exact False.elim steps
+    | live =>
+      obtain ⟨readAt, result, read, steps⟩ := steps
+      cases result with
+      | error error => obtain ⟨_, _, _, impossible⟩ := steps; exact False.elim impossible
+      | ok observed =>
+        dsimp only at steps
+        split at steps
+        · exact retained_entry (previous := none) (cacheRefines world readAt observed read) steps
+        · exact False.elim steps
+  | poll =>
+    cases state with
+    | terminal => exact False.elim steps
+    | exited actual previous =>
+      exact retained_entry (actual := actual) (previous := previous) (world := world) (initial actual previous rfl) steps
+    | live =>
+      obtain ⟨polledAt, result, polled, steps⟩ := steps
+      cases result with
+      | error error => obtain ⟨_, _, _, impossible⟩ := steps; exact False.elim impossible
+      | ok result =>
+        cases result with
+        | none => exact False.elim steps
+        | some observed =>
+          exact retained_entry (previous := none) (pollRefines world polledAt observed polled) steps
+  | terminate =>
+    cases state with
+    | terminal => exact False.elim steps
+    | exited actual previous =>
+      exact retained_entry (actual := actual) (previous := previous) (world := world) (initial actual previous rfl) steps
+    | live =>
+      obtain ⟨allocatedAt, reference, allocated, stoppedAt, stopped, _, observedAt, observed, read, steps⟩ := steps
+      have sampled : ∀ observation, observed = some (.ok observation) → P observedAt observation := by
+        intro observation same
+        exact refRefines reference world allocatedAt stoppedAt observedAt observation allocated (same ▸ read)
+      cases stopped with
+      | error error =>
+        cases observed with
+        | none =>
+          dsimp only [fromRegistrar, Except.mapError, failedTermination] at steps
+          split at steps
+          · exact False.elim steps
+          · obtain ⟨_, _, _, impossible⟩ := steps; exact False.elim impossible
+        | some observed =>
+          cases observed with
+          | error _ => obtain ⟨_, _, _, impossible⟩ := steps; exact False.elim impossible
+          | ok actual =>
+            dsimp only [fromRegistrar, Except.mapError, failedTermination] at steps
+            split at steps
+            · exact False.elim steps
+            · exact retained_entry (previous := some (.registrar error)) (sampled actual rfl) steps
+      | ok ignored =>
+        cases ignored
+        obtain ⟨selectedAt, result, selected, steps⟩ := steps
+        cases result with
+        | error error => obtain ⟨_, _, _, impossible⟩ := steps; exact False.elim impossible
+        | ok actual =>
+          have known := select_root_refines io handle P cacheRefines observed observedAt selectedAt actual sampled selected
+          exact retained_entry (previous := none) known steps
+
+/-- The writer's call always sees the exact exit and retained failure, independently of the reaping model. -/
+theorem writer_entry_state
+    (io : MonadSemantics IO ResourceState) (handle : Handle) (writer : Writer α)
+    (root : RootEffects.Observation) (retained : Option Error) (before atCall : ResourceState × OperationState)
+    (called : Entry io handle writer root retained before atCall) : atCall.2 = .exited root retained :=
+  (entry_projection io handle (fun _ _ => True) (by intros; trivial) (by intros; trivial) (by intros; trivial)
+    writer root retained before atCall (by intros; trivial) called).1
 
 theorem finish_entry_refines_reaping
-    (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (native : ReapingBoundary io partialIO) (handle : Handle) (pid : UInt32) (identity : Nat)
+    (io : MonadSemantics IO ResourceState) (partialIO : PrefixSemantics IO io)
+    (handle : Handle) (pid : UInt32) (identity : Nat)
     (references : Memory.RefBoundary (Option (Except IO.Error RootEffects.Observation)) ResourceState io)
     (referenceSources : ∀ reference, Observer.Control io partialIO references handle reference)
     (cacheRefines : ∀ before after observation, handle.ReadsCachedRoot io before observation after → Known pid identity after observation)
     (pollRefines : ∀ before after observation, handle.PollsRoot io before observation after → Known pid identity after observation)
-    (entry : EntryBoundary io memory partialIO prefixMemory handle)
     {α : Type} (writer : Writer α) (root : RootEffects.Observation) (retained : Option Error)
     (before atCall : ResourceState × OperationState) (initial : StateKnown pid identity before.1 before.2)
-    (called : entry.calls (writer.invoke handle) root retained before atCall) : Known pid identity atCall.1 root := by
-  have state := writer_entry_state io memory partialIO prefixMemory handle entry writer root retained before atCall called
-  have known := writer_prefix_preserves io memory partialIO prefixMemory native handle pid identity references referenceSources
-    cacheRefines pollRefines writer before atCall initial (entry.progress called)
-  simpa only [state, StateKnown] using known
+    (called : Entry io handle writer root retained before atCall) :
+    atCall.2 = .exited root retained ∧ Known pid identity atCall.1 root := by
+  apply entry_projection io handle (Known pid identity) cacheRefines pollRefines ?_
+    writer root retained before atCall ?_ called
+  · intro reference
+    exact Observer.read_refines_reaping io partialIO references handle pid identity reference
+      (referenceSources reference) pollRefines
+  · intro actual previous same
+    simpa only [same, StateKnown] using initial
 
 def FinishDescendant (io : MonadSemantics IO ResourceState) (partialIO : PrefixSemantics IO io)
     (handle : Handle) (root : RootEffects.Observation) (retained : Option Error)
@@ -937,8 +1002,7 @@ def FinishDescendant (io : MonadSemantics IO ResourceState) (partialIO : PrefixS
 /-- The enclosing atomic activation and its actual callee prefix. -/
 structure CleanupContext
     (io : MonadSemantics IO ResourceState) (memory : Memory.Boundary OperationState ResourceState io)
-    (partialIO : PrefixSemantics IO io) (prefixMemory : Memory.PrefixBoundary OperationState ResourceState io memory partialIO)
-    (handle : Handle) (entry : EntryBoundary io memory partialIO prefixMemory handle) (current : ResourceState) where
+    (partialIO : PrefixSemantics IO io) (handle : Handle) (current : ResourceState) where
   Result : Type
   writer : Writer Result
   root : RootEffects.Observation
@@ -946,7 +1010,7 @@ structure CleanupContext
   acquired : ResourceState × OperationState
   atCall : ResourceState × OperationState
   contents : handle.OperationCell (fun mutex => memory.contents mutex acquired.1 acquired.2)
-  called : entry.calls (writer.invoke handle) root retained acquired atCall
+  called : Entry io handle writer root retained acquired atCall
   descendant : FinishDescendant io partialIO handle root retained atCall.1 current
 
 theorem cleanup_context_refines_reaping
@@ -961,15 +1025,14 @@ theorem cleanup_context_refines_reaping
     (pollRefines : ∀ before after observation, handle.PollsRoot io before observation after → Known pid identity after observation)
     (source : WriterSource io memory partialIO prefixMemory exceptions handle)
     (initialized : Initialized io handle)
-    (entry : EntryBoundary io memory partialIO prefixMemory handle)
-    (current : ResourceState) (context : CleanupContext io memory partialIO prefixMemory handle entry current) :
+    (current : ResourceState) (context : CleanupContext io memory partialIO handle current) :
     current.kernel.rootReaped identity = true := by
   have knowledge := initialized_contents_refine_reaping io memory partialIO prefixMemory exceptions catching native handle pid identity
     references referenceSources cacheRefines pollRefines source initialized
   have initial := knowledge context.acquired.1 context.acquired.2 context.contents
-  have entered := finish_entry_refines_reaping io memory partialIO prefixMemory native handle pid identity
-    references referenceSources cacheRefines pollRefines entry context.writer context.root context.retained
+  have entered := finish_entry_refines_reaping io partialIO handle pid identity
+    references referenceSources cacheRefines pollRefines context.writer context.root context.retained
     context.acquired context.atCall initial context.called
-  exact (entered.advance io partialIO native _ pid identity context.root context.atCall.1 current context.descendant).2
+  exact (entered.2.advance io partialIO native _ pid identity context.root context.atCall.1 current context.descendant).2
 
 end Process.CompletionRootSource

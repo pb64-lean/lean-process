@@ -3,10 +3,10 @@ module
 public section
 
 /-!
-# Scalar types at the POSIX boundary
+# Types at the POSIX boundary
 
-These aliases describe only the machine representation crossing the native
-boundary.  Platform constants and all process-guard policy live in Lean.
+The scalar aliases describe the representation crossing the native boundary.
+Opaque types keep native resource identities separate.
 -/
 
 namespace ProcessGuard.Posix
@@ -18,7 +18,10 @@ abbrev Errno := UInt32
 abbrev WaitStatus := UInt32
 abbrev SysResult (α : Type) := Except Errno α
 
-/-- An opaque pointer-sized token whose allocation and destruction are paired. -/
-abbrev NativeHandle := USize
+-- Distinct external objects. Each operation borrows its owner, including close.
+opaque DirectoryStream : Type := Unit
+opaque SpawnFileActions : Type := Unit
+opaque SpawnAttributes : Type := Unit
+opaque SignalSet : Type := Unit
 
 end ProcessGuard.Posix

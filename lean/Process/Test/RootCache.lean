@@ -7,6 +7,15 @@ namespace Process.Test.RootCache
 
 open ProcessGuard ProcessGuard.Posix Process.Managed
 
+@[extern "test_attach"] private opaque attach (pid : UInt32) : IO Bool
+@[extern "test_pending_stop"] private opaque pendingStop (pid : UInt32) : IO Bool
+@[extern "test_detach"] private opaque detach (pid : UInt32) : IO Bool
+@[extern "test_tid"] private opaque threadId : IO UInt32
+@[extern "test_interrupt_wait"] private opaque interruptWait (tid : UInt32) : IO Bool
+@[extern "test_interruption_seen"] private opaque interruptionSeen : IO Bool
+@[extern "test_subreaper"] private opaque subreaper : IO Bool
+@[extern "test_blocked_syscall"] private opaque blockedSyscall (tid : UInt32) (waiting : Bool) : IO Bool
+
 private def fail (message : String) : IO α := throw (IO.userError message)
 
 private def expect (condition : Bool) (message : String) : IO Unit := do
@@ -172,7 +181,7 @@ private def testRootObservation (scenario : Scenario) : IO Unit := do
       | .ok handle => pure handle
       | .error error => fail s!"TERM-ignoring child launch failed: {repr error}"
     waitPromise sinkEntered
-    -- A concurrent stdin writer can hold this mutex until the child is killed.
+    -- The child cell can be briefly unavailable during stdin transfer.
     -- Polling must yield immediately without tying up the operation lock.
     managed.child.atomically do
       let polling ← IO.asTask managed.tryAwaitChecked Task.Priority.dedicated
@@ -229,17 +238,39 @@ def runUntilReleased : IO UInt32 := do
     IO.sleep 1
   pure 92
 
-private def withNaturalExit (retry : Bool)
-    (test : Handle → IO Unit → IO Unit) : IO Unit := do
+def runWithDescendant : IO UInt32 := do
+  let child ← IO.Process.spawn { cmd := (← IO.appPath).toString, args := #["--hold-stdin"] }
+  IO.FS.writeFile "descendant" (toString child.pid)
+  runUntilReleased
+
+private def descendantPid (runtime : System.FilePath) : IO UInt32 := do
+  for _ in [:2_000] do
+    if ← (runtime / "descendant").pathExists then
+      if let some pid := (← IO.FS.readFile (runtime / "descendant")).toNat? then
+        return UInt32.ofNat pid
+    IO.sleep 1
+  fail "descendant never started"
+
+private def withChild (mode : String) (retry : Bool)
+    (test : Handle → System.FilePath → IO Unit) : IO Unit := do
   let runtime ← IO.FS.createTempDir
   let pair ← fromSys "socketpair" (← socketPair 0 3_000)
   let events ← IO.mkRef #[]
   let pid ← IO.mkRef 0
   let pin ← IO.mkRef none
   let server ← IO.asTask (do
-    discard <| confirm pair.guard events pid pin
+    let pinned ← confirm pair.guard events pid pin
     for attempt in [:(if retry then 2 else 1)] do
       expect ((← request pair.guard events) == "SIGNAL 17 KILL") "expected KILL after root exit"
+      if mode == "--descendant" then
+        -- This test process is a subreaper. The root has exited, so reap only
+        -- its orphan after delivering a real KILL to the original group.
+        let orphan ← descendantPid runtime
+        discard <| fromSys "signal descendant" (← signalPidfdGroup pinned .kill)
+        let some status ← fromSys "reap descendant" (← waitPidOnce orphan true)
+          | fail "descendant did not exit"
+        expect (waitStatusExitCode status == 137) "descendant was not killed"
+        expect (!(← fromSys "group liveness" (← pidfdGroupIsAlive pinned))) "group survived KILL"
       send pair.guard "OK\n"
       expect ((← request pair.guard events) == "RELEASE 17") "missing RELEASE after root exit"
       if retry && attempt == 0 then
@@ -250,35 +281,44 @@ private def withNaturalExit (retry : Bool)
   let app ← IO.appPath
   let spec : Spec := {
     childHost := app
-    command := #[app.toString, "--exit-on-marker"]
+    command := #[app.toString, mode]
     cwd := runtime
     runtimeDirectory := runtime
     stdoutLog := runtime / "stdout.bin"
     stderrLog := runtime / "stderr.bin"
     startupTimeoutMs := 2_000
-    killTimeoutMs := 10
+    killTimeoutMs := if retry then 10 else 2_000
     drainTimeoutMs := 1_000
   }
   try
     let managed ← match ← ({ client } : Launcher).launch spec with
       | .ok handle => pure handle
       | .error error => fail s!"natural-exit launch failed: {repr error}"
-    let publish : IO Unit := do
-      IO.FS.writeFile (runtime / "exit") ""
-      match ← managed.waitRoot with
-      | .error error => fail s!"natural root wait failed: {repr error}"
-      | .ok root => expect (root.exitCode == 23) "unexpected natural exit"
-    try test managed publish
+    try test managed runtime
     catch error =>
       if let some pinned ← pin.get then discard <| signalPidfdGroup pinned .kill
       discard <| managed.waitRoot
       throw error
     waitTask "natural-exit guard settlement" server
+    match ← waitPidNoHang (← pid.get) with
+    | .error error => expect (error == Errno.noChild) "unexpected wait error after reap"
+    | .ok _ => fail "root is still waitable after settlement"
+    let state ← managed.snapshot
+    expect (state.phase == .closed && state.guardCustodyReleased && !state.uncertain)
+      "natural exit did not complete custody cleanup"
   finally
     if let some pinned ← pin.get then discard <| close pinned
     discard <| client.close
     discard <| close pair.guard
     IO.FS.removeDirAll runtime
+
+private def withNaturalExit (retry : Bool) (test : Handle → IO Unit → IO Unit) : IO Unit :=
+  withChild "--exit-on-marker" retry fun managed runtime =>
+    test managed do
+      IO.FS.writeFile (runtime / "exit") ""
+      match ← managed.waitRoot with
+      | .error error => fail s!"natural root wait failed: {repr error}"
+      | .ok root => expect (root.exitCode == 23) "unexpected natural exit"
 
 private def fillPipe (writer : Fd) : IO Unit := do
   let bytes := ByteArray.mk (Array.replicate 4096 65)
@@ -337,9 +377,9 @@ private def testBlockedWriter (poll : Bool) : IO Unit :=
   withFullStdin false fun managed reader => do
     let writer ← IO.asTask (managed.writeStdin "y".toUTF8) Task.Priority.dedicated
     for _ in [:2_000] do
-      if (← managed.child.tryAtomically get).isNone then break
+      if (← managed.stdinLock.tryAtomically get).isNone then break
       IO.sleep 1
-    expect (← managed.child.tryAtomically get).isNone "writer did not acquire the stdin mutex"
+    expect (← managed.stdinLock.tryAtomically get).isNone "writer did not acquire the stdin mutex"
     let settle : IO (Except Error (Option Result)) := do
       if poll then managed.tryAwait else pure ((← managed.await).map some)
     let awaiting ← IO.asTask settle Task.Priority.dedicated
@@ -379,7 +419,102 @@ private def testInterruptedWaiter : IO Unit := withNaturalExit true fun managed 
   | .error error => fail s!"cleanup after a superseded wait error failed: {repr error}"
   | .ok completion => expect (completion.result.exitCode == 23) "published exit was lost"
 
+private def waitUntil (label : String) (check : IO Bool) : IO Unit := do
+  for _ in [:2_000] do
+    if ← check then return
+    IO.sleep 1
+  fail s!"timed out waiting for {label}"
+
+private def startBlocked (waiting : Bool) (action : IO α) :
+    IO (UInt32 × Task (Except IO.Error α)) := do
+  let started ← IO.Promise.new
+  let task ← IO.asTask (do
+    started.resolve (← threadId)
+    action) Task.Priority.dedicated
+  let some tid ← IO.wait started.result? | fail "worker did not start"
+  waitUntil (if waiting then "waitpid" else "blocked pipe write") (blockedSyscall tid waiting)
+  pure (tid, task)
+
+private def checkExit (result : Except Error Result) : IO Unit :=
+  match result with
+  | .ok result => expect (result.exitCode == 23) s!"wrong terminal exit {result.exitCode}"
+  | .error error => fail s!"settlement failed: {repr error}"
+
+/-- The writer is in write(2) before the root is allowed to exit. The only
+remaining pipe reader is a real non-reading descendant in the pinned group. -/
+private def testUncachedExit (poll flushClose : Bool) : IO Unit :=
+  withChild "--descendant" false fun managed runtime => do
+    let orphan ← descendantPid runtime
+    let flags := Constants.oCloexec ||| Constants.oNonblock ||| Constants.oWronly
+    if let .error error ← managed.writeStdin "x".toUTF8 (flush := false) then
+      fail s!"buffer stdin: {repr error}"
+    let fd ← fromSys "open descendant pipe" (← Native.openRaw s!"/proc/{orphan}/fd/0" flags 0)
+    try fillPipe fd finally discard <| close fd
+    let (_, writer) ← startBlocked false
+      (if flushClose then managed.closeStdin else managed.writeStdin "y".toUTF8)
+    expect (← managed.rootExitObserved.atomically get).isNone "unexpected cached observation"
+    IO.FS.writeFile (runtime / "exit") ""
+    let awaiting ← IO.asTask (do
+      if !poll then return ← managed.await
+      repeat
+        match ← managed.tryAwait with
+        | .ok none => IO.sleep 1
+        | .ok (some result) => return .ok result
+        | .error error => return .error error) Task.Priority.dedicated
+    let result ← waitTask "uncached exit with blocked stdin" awaiting
+    match ← waitTask "writer after descendant death" writer with
+    | .error (.process action _) =>
+        expect (action == if flushClose then "close stdin" else "write stdin") "unexpected stdin error"
+    | _ => fail "blocked stdin did not report the loss of its reader"
+    match result with
+    | .error (.process "close exited child stdin" "stdin is busy") => checkExit (← managed.await)
+    | _ => checkExit result
+    expect (← managed.child.atomically get).isNone "stdin owner survived settlement"
+
+def runTraced : IO UInt32 := do
+  IO.FS.writeFile "trace-ready" ""
+  runUntilReleased
+
+private def testTracedStop (poll : Bool) : IO Unit :=
+  withChild "--trace-stop" false fun managed runtime => do
+    let pid := managed.registration.processGroup.value
+    waitUntil "workload exec" (runtime / "trace-ready").pathExists
+    -- Attach to the process leader. Lean runs main on a worker thread.
+    expect (← attach pid) "could not attach to the managed root"
+    waitUntil "pending ptrace stop" (pendingStop pid)
+    if poll then
+      match ← managed.tryAwait with
+      | .ok none => pure ()
+      | other => fail s!"poll treated a traced stop as terminal: {repr other}"
+      expect (!(← pendingStop pid)) "poll did not consume a pending traced stop"
+      expect (← managed.rootExitObserved.atomically get).isNone "cached stopped child"
+    -- A blocking wait must consume the stop and sleep again. In the poll
+    -- case there is no pending stop left for the blocking waiter.
+    let (tid, waiter) ← startBlocked true managed.await
+    waitUntil "consumption of ptrace stop" (do pure (!(← pendingStop pid)))
+    waitUntil "waitpid after ptrace stop" (blockedSyscall tid true)
+    expect (← detach pid) "could not resume traced child"
+    IO.FS.writeFile (runtime / "exit") ""
+    checkExit (← waitTask "traced child terminal exit" waiter)
+
+private def testUncontendedInterrupt : IO Unit :=
+  withChild "--exit-on-marker" false fun managed runtime => do
+    let (tid, waiter) ← startBlocked true managed.await
+    expect (← interruptWait tid) "could not interrupt the waiting thread"
+    waitUntil "delivery of SIGUSR1" interruptionSeen
+    waitUntil "waitpid retry" (blockedSyscall tid true)
+    expect (!(← managed.snapshot).uncertain) "an interrupted wait poisoned custody"
+    IO.FS.writeFile (runtime / "exit") ""
+    checkExit (← waitTask "interrupted waiter" waiter)
+
 def runTest : IO Unit := do
+  expect (← subreaper) "install test subreaper"
+  testUncachedExit false false
+  testUncachedExit true false
+  testUncachedExit false true
+  testTracedStop false
+  testTracedStop true
+  testUncontendedInterrupt
   testRootObservation .terminateDuringAwait
   testRootObservation .pumpDuringAwait
   testRootObservation .terminateAfterDisconnect
@@ -395,6 +530,9 @@ public def main (arguments : List String) : IO UInt32 :=
   match arguments with
   | "child-host" :: _ => ProcessGuard.run arguments
   | ["--ignore-term"] => Process.Test.RootCache.runChild
+  | ["--trace-stop"] => Process.Test.RootCache.runTraced
+  | ["--descendant"] => Process.Test.RootCache.runWithDescendant
+  | ["--hold-stdin"] => IO.sleep 30_000 *> pure 94
   | ["--exit-on-marker"] => Process.Test.RootCache.runUntilReleased
   | [] => Process.Test.RootCache.runTest *> pure 0
   | _ => pure 2

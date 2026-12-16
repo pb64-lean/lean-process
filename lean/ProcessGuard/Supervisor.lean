@@ -527,7 +527,7 @@ private partial def holdPoisonedGeneration
 
 private def poisonUnboundGeneration
     (credentialDirectory : Fd) (lifetimeLock : Option Fd) : IO α := do
-  clearRuntimeCredentials credentialDirectory
+  clearRuntimeCredentials credentialDirectory lifetimeLock
   bestEffortError
     "process-guard: exact daemon-group identity is uncertain; retaining the generation lock indefinitely"
   holdPoisonedGeneration credentialDirectory lifetimeLock
@@ -634,16 +634,16 @@ private def runSupervisorCore (options : SupervisorOptions) : IO UInt32 := do
                 closeQuietly (natToUInt32 options.bootstrapFd)
                 pure (natToUInt32 eofExitCode)
             | .ok () =>
-              match ← Posix.openPrivateDirectory options.credentialDirectory with
+              match ← Posix.openPrivateDirectoryWithIdentity options.credentialDirectory with
           | .error error =>
               reportErrno "process-guard: could not bind private credential directory" error
               closeQuietly (natToUInt32 options.bootstrapFd)
               pure (natToUInt32 eofExitCode)
-          | .ok credentialDirectory =>
+          | .ok (credentialDirectory, identity) =>
               let lifetimeResult : SysResult (Option Fd) ← match options.lifetimeLock with
                 | none => pure (Except.ok none)
                 | some path => do
-                    match ← Posix.acquireLifetimeLock path with
+                    match ← Posix.acquireLifetimeLock path (some identity) with
                     | .ok descriptor => pure (Except.ok (some descriptor))
                     | .error error => pure (Except.error error)
               match lifetimeResult with

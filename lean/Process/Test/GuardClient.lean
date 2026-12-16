@@ -1,4 +1,8 @@
-import Process.Guard.Client
+module
+
+import all Process.Guard.Client
+import all ProcessGuard.Model
+meta import ProcessGuard.Replies
 import Lean.Elab.Tactic.Decide
 
 open ProcessGuard
@@ -277,10 +281,37 @@ def testGuardEof : IO Unit := do
   discard <| await server
   discard <| client.close
 
+private def expectAdoptionFailure (adopt : IO Client) (expected : Errno) : IO Unit := do
+  try
+    let client ← adopt
+    discard <| client.close
+    fail "adoption succeeded without descriptor protection"
+  catch
+    | .otherError error _ => expectEq error expected "adoption changed protection errno"
+    | exception => throw exception
+
+def testAdoptionFailure : IO Unit := do
+  expectAdoptionFailure (Client.ofDescriptor invalidDescriptor) Errno.badDescriptor
+  -- Exercise the failure path with an open, inheritable descriptor.
+  let pair ← newSocketPair
+  try
+    discard <| fromSys "clear FD_CLOEXEC" (← Native.fcntlSetRaw pair.child Constants.fSetFd 0)
+    expectAdoptionFailure (Client.finishAdoption pair.child (.error Errno.permissionDenied))
+      Errno.permissionDenied
+    expectEq (← Native.fcntlGetRaw pair.child Constants.fGetFd) (.error Errno.badDescriptor)
+      "failed adoption left the control descriptor open"
+  finally
+    closeIgnoringErrors pair.guard
+
+-- Adoption succeeds, but the first protocol write fails with EBADF.
+private def readOnlyClient : IO Client := do
+  let fd ← fromSys "open read-only descriptor" (← Native.openRaw "/dev/null" Constants.oRdonly 0)
+  Client.ofDescriptor fd
+
 def testResourceFailureIsTerminal : IO Unit := do
-  let client ← Client.ofDescriptor invalidDescriptor
-  expectEq (← client.ping) (.error (.transport Posix.Errno.invalidArgument))
-    "invalid descriptor did not preserve errno"
+  let client ← readOnlyClient
+  expectEq (← client.ping) (.error (.transport Errno.badDescriptor))
+    "failed write did not preserve errno"
   let state ← client.snapshot
   expectEq state.phase .terminal "resource failure left the channel reusable"
   expectEq (← client.ping) (.error .closed)
@@ -331,28 +362,29 @@ def testHeartbeatHasImmediateRenewalAndStoppableOwner : IO Unit := do
   closeIgnoringErrors pair.guard
 
 def testHeartbeatStartupFailureIsReported : IO Unit := do
-  let client ← Client.ofDescriptor invalidDescriptor
+  let client ← readOnlyClient
   let observed ← IO.mkRef (none : Option Error)
   match ← startHeartbeat client (fun error => observed.set (some error)) with
   | .error (.transport error) =>
-      expectEq error Posix.Errno.invalidArgument
+      expectEq error Errno.badDescriptor
         "startup heartbeat changed transport errno"
   | .error error => fail s!"startup heartbeat returned wrong failure: {error}"
   | .ok owner =>
       owner.stop
       fail "startup heartbeat unexpectedly created an owner"
-  expectEq (← observed.get) (some (.transport Posix.Errno.invalidArgument))
+  expectEq (← observed.get) (some (.transport Errno.badDescriptor))
     "startup heartbeat did not report containment failure"
   discard <| client.close
 
 end Process.Test.GuardClient
 
-def main : IO Unit := do
+public def main : IO Unit := do
   Process.Test.GuardClient.testFullControlSurface
   Process.Test.GuardClient.testTypedRejectionKeepsChannelUsable
   Process.Test.GuardClient.testConcurrentTransactionsAreSerialized
   Process.Test.GuardClient.testMalformedResponseEdges
   Process.Test.GuardClient.testGuardEof
+  Process.Test.GuardClient.testAdoptionFailure
   Process.Test.GuardClient.testResourceFailureIsTerminal
   Process.Test.GuardClient.testHeartbeatHasImmediateRenewalAndStoppableOwner
   Process.Test.GuardClient.testHeartbeatStartupFailureIsReported

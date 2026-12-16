@@ -360,8 +360,7 @@ structure CallbackControl (io : MonadSemantics IO ResourceState) (partialIO : Pr
   roots : MemoryResources.PrefixControl io partialIO (Option RootEffects.Observation) owned
   exceptions : ExceptionBoundary IO io
   catching : PrefixCatchBoundary IO io partialIO exceptions
-  poll : ∀ {config : IO.Process.StdioConfig} (child : IO.Process.Child config),
-    partialIO.Frames (ResourceAdvance owned) child.tryWait
+  poll : ∀ pid, partialIO.Frames (ResourceAdvance owned) (waitPidNoHang pid)
 
 theorem poll_prefix_frame (io : MonadSemantics IO ResourceState) (partialIO : PrefixSemantics IO io)
     (owned : List Fd) (native : CallbackControl io partialIO owned) (child : IO.Process.Child config) :
@@ -370,7 +369,7 @@ theorem poll_prefix_frame (io : MonadSemantics IO ResourceState) (partialIO : Pr
   · apply Program.interpret_frames io partialIO _ (ResourceAdvance.refl owned) (ResourceAdvance.trans owned)
     refine ⟨?_, fun _ => trivial⟩
     exact PrefixSemantics.Frames.catching partialIO native.exceptions native.catching _ (ResourceAdvance.trans owned) _ _
-      (PrefixSemantics.Frames.bind partialIO _ (ResourceAdvance.trans owned) _ _ (native.poll child)
+      (PrefixSemantics.Frames.bind partialIO _ (ResourceAdvance.trans owned) _ _ (native.poll child.pid)
         (fun _ => PrefixSemantics.Frames.pure partialIO _ (ResourceAdvance.refl owned) _))
       (fun _ => PrefixSemantics.Frames.pure partialIO _ (ResourceAdvance.refl owned) _)
   · intro checked

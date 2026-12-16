@@ -25,6 +25,7 @@ def permissionDenied : Errno := Constants.eperm
 def accessDenied : Errno := Constants.eacces
 def noSuchProcess : Errno := Constants.esrch
 def notFound : Errno := Constants.enoent
+def badDescriptor : Errno := Constants.ebadf
 def noChild : Errno := Constants.echild
 def tryAgain : Errno := Constants.eagain
 def wouldBlock : Errno := Constants.ewouldblock
@@ -1003,17 +1004,60 @@ def privateDirectoryAtMatches
   | .error error => pure (.error error)
   | .ok (descriptor, actual) => closeWithValue descriptor (.ok (actual == expected))
 
-def acquireLifetimeLock (path : String) : IO (SysResult Fd) := do
+/--
+Walk from the root, including the physical working directory for relative
+paths. An intermediate symlink could itself be a credential entry, even
+when its target is outside the directory. Never follow one. Open the final
+name relative to the very parent checked here.
+-/
+private def openGenerationLock
+    (path : String) (flags : Int32) (credentials : FileIdentity) :
+    IO (SysResult Fd) := do
+  if !validCString path then return .error Errno.invalidArgument
+  let mut absolute := path
+  unless path.startsWith "/" do
+    try absolute := ((← IO.currentDir) / path).toString
+    catch error => return .error (errnoOfIOError error)
+  let components := absolute.splitOn "/"
+  let some file := components.getLast? | return .error Errno.invalidArgument
+  if !isFlatName file then return .error Errno.invalidArgument
+  let mut current ← openDirectoryWithIdentity "/"
+  for name in components.dropLast do
+    if name.isEmpty || name == "." then continue
+    match current with
+    | .error error => return .error error
+    | .ok (directory, identity) =>
+        if identity == credentials then return ← closeThenError directory Errno.invalidArgument
+        -- Components are NUL-free and split at '/'. Resolve '..' in the kernel.
+        let next ← Native.openAtRaw directory name directoryOpenFlags 0
+        closeIgnoringErrors directory
+        match next with
+        | .error error => return .error error
+        | .ok descriptor => current ← validateOpenedDirectory descriptor
+  match current with
+  | .error error => return .error error
+  | .ok (directory, identity) =>
+      if identity == credentials then return ← closeThenError directory Errno.invalidArgument
+      let opened ← Native.openAtRaw directory file flags Constants.privateFileMode
+      closeIgnoringErrors directory
+      return opened
+
+def acquireLifetimeLock (path : String) (credentials : Option FileIdentity := none) :
+    IO (SysResult Fd) := do
   let flags := Constants.oRdwr ||| Constants.oCreat ||| Constants.oNonblock |||
     Constants.oNofollow ||| Constants.oCloexec
-  match ← openPath path flags Constants.privateFileMode with
+  let opened ← match credentials with
+    | some excluded => openGenerationLock path flags excluded
+    | none => openPath path flags Constants.privateFileMode
+  match opened with
   | .error error => pure (.error error)
   | .ok descriptor =>
       match ← fstat descriptor with
       | .error error => closeThenError descriptor error
       | .ok stat =>
           let owner ← Native.geteuidRaw
-          if !isRegular stat || !ownedBy stat owner then
+          -- Never adopt an existing hard link to a credential as the lock.
+          if !isRegular stat || !ownedBy stat owner || (credentials.isSome && stat.linkCount != 1) then
             closeThenError descriptor Errno.permissionDenied
           else
             match ← Native.fchmodRaw descriptor Constants.privateFileMode with
@@ -1799,7 +1843,7 @@ structure DirectoryListing where
 deriving BEq
 
 private partial def scanDirectory
-    (stream : NativeHandle) (capacity : Nat) (names : Array ByteArray) :
+    (stream : DirectoryStream) (capacity : Nat) (names : Array ByteArray) :
     IO DirectoryListing := do
   if names.size >= capacity then
     pure { names }
@@ -1814,7 +1858,7 @@ private partial def scanDirectory
           scanDirectory stream capacity (names.push name)
 
 private def finishDirectoryScan
-    (stream : NativeHandle) (result : DirectoryListing) : IO DirectoryListing := do
+    (stream : DirectoryStream) (result : DirectoryListing) : IO DirectoryListing := do
   let closeResult ← Native.closedirRaw stream
   match result.error, closeResult with
   | some _, _ => pure result
@@ -1873,12 +1917,12 @@ inductive OperationLeaseState where
 namespace LeaseDirectoryEffects
 
 inductive Operation : Type → Type where
-  | read (stream : NativeHandle) : Operation (SysResult (Option ByteArray))
+  | read (stream : DirectoryStream) : Operation (SysResult (Option ByteArray))
 
 def invoke : {α : Type} → Operation α → IO α
   | _, .read stream => Native.readdirRaw stream
 
-def machine (stream : NativeHandle) : Process.Effect.Machine Operation Unit OperationLeaseState where
+def machine (stream : DirectoryStream) : Process.Effect.Machine Operation Unit OperationLeaseState where
   step _ := .call (.read stream) fun result => .done <| match result with
     | .error _ => .inl .invalid
     | .ok none => .inl .empty
@@ -1887,7 +1931,7 @@ def machine (stream : NativeHandle) : Process.Effect.Machine Operation Unit Oper
 
 end LeaseDirectoryEffects
 
-private def operationLeaseContents (stream : NativeHandle) : IO OperationLeaseState := do
+private def operationLeaseContents (stream : DirectoryStream) : IO OperationLeaseState := do
   pure (← (LeaseDirectoryEffects.machine stream).interpret LeaseDirectoryEffects.invoke ()).val
 
 def inspectOperationLeases (path : String) : IO OperationLeaseState := do
@@ -1985,7 +2029,7 @@ private inductive SocketPairConfigurationResult where
   | ready (pair : SocketPair)
   | failed (error : Errno) (retained : SocketPair)
 
-private def setCloseOnExec (descriptor : Fd) : IO (SysResult Unit) := do
+def setCloseOnExec (descriptor : Fd) : IO (SysResult Unit) := do
   match ← Native.fcntlGetRaw descriptor Constants.fGetFd with
   | .error error => pure (.error error)
   | .ok flags =>
@@ -2101,19 +2145,6 @@ def socketPair (reserved : Fd) (timeoutMilliseconds : UInt32) :
 private def validateCStringArray (values : Array String) : Bool :=
   values.all validCString
 
-private partial def populateCStringVector
-    (vector : NativeHandle) (values : Array String) (index : Nat) : IO Unit := do
-  if index < values.size then
-    Native.cstringVectorSet vector (USize.ofNat index) values[index]!
-    populateCStringVector vector values (index + 1)
-
-private def makeCStringVector (values : Array String) : IO (SysResult NativeHandle) := do
-  match ← Native.cstringVectorAlloc (USize.ofNat values.size) with
-  | .error error => pure (.error error)
-  | .ok vector =>
-      populateCStringVector vector values 0
-      pure (.ok vector)
-
 private def lastEnvironmentValue?
     (environment : Array (String × String)) (name : String) : Option String :=
   environment.foldl
@@ -2150,7 +2181,7 @@ private def daemonEnvironment (controlFd : Fd) : IO (SysResult (Array String)) :
     pure (.error (errnoOfIOError error))
 
 private def setupFileActions
-    (actions : NativeHandle) (childControl guardControl controlFd : Fd) :
+    (actions : SpawnFileActions) (childControl guardControl controlFd : Fd) :
     IO (SysResult Unit) := do
   match ← Native.spawnFileActionsAddClose actions guardControl with
   | .error error => pure (.error error)
@@ -2159,19 +2190,13 @@ private def setupFileActions
       | .error error => pure (.error error)
       | .ok () => Native.spawnFileActionsAddClose actions childControl
 
-private def addDefaultSignals (signalSet : NativeHandle) : IO (SysResult Unit) := do
-  match ← Native.signalSetEmpty signalSet with
-  | .error error => pure (.error error)
-  | .ok () =>
-      let mut result : SysResult Unit := .ok ()
-      for signal in #[Constants.signalHangup, Constants.signalInterrupt, Constants.signalQuit,
-          Constants.signalTerminate, Constants.signalPipe, Constants.signalChild] do
-        match result with
-        | .error _ => pure ()
-        | .ok () => result ← Native.signalSetAdd signalSet signal
-      pure result
+private def addDefaultSignals (signalSet : SignalSet) : IO (SysResult Unit) := do
+  for signal in #[Constants.signalHangup, Constants.signalInterrupt, Constants.signalQuit,
+      Constants.signalTerminate, Constants.signalPipe, Constants.signalChild] do
+    if let .error error ← Native.signalSetAdd signalSet signal then return .error error
+  return .ok ()
 
-private def setupSpawnAttributes (attributes : NativeHandle) : IO (SysResult Unit) := do
+private def setupSpawnAttributes (attributes : SpawnAttributes) : IO (SysResult Unit) := do
   match ← Native.spawnAttributesSetPgroup attributes 0 with
   | .error error => pure (.error error)
   | .ok () =>
@@ -2182,16 +2207,15 @@ private def setupSpawnAttributes (attributes : NativeHandle) : IO (SysResult Uni
             match ← addDefaultSignals signalSet with
             | .error error => pure (.error error)
             | .ok () => Native.spawnAttributesSetSignalDefault attributes signalSet
-          Native.signalSetDestroy signalSet
+          discard <| Native.signalSetDestroy signalSet
           match signalResult with
           | .error error => pure (.error error)
           | .ok () =>
               Native.spawnAttributesSetFlags attributes
                 (Constants.spawnSetProcessGroup ||| Constants.spawnSetSignalDefault)
 
-private def spawnWithVectors
+private def spawnWithEnvironment
     (arguments environment : Array String)
-    (argumentVector environmentVector : NativeHandle)
     (childControl guardControl controlFd : Fd) : IO (SysResult Pid) := do
   match ← Native.spawnFileActionsInit with
   | .error error => pure (.error error)
@@ -2207,8 +2231,7 @@ private def spawnWithVectors
                   match ← setupSpawnAttributes attributes with
                   | .error error => pure (.error error)
                   | .ok () =>
-                      Native.posixSpawnpRaw arguments[0]! actions attributes
-                        argumentVector environmentVector arguments environment
+                      Native.posixSpawnpRaw arguments[0]! actions attributes arguments environment
                 discard <| Native.spawnAttributesDestroy attributes
                 pure spawned
       discard <| Native.spawnFileActionsDestroy actions
@@ -2225,19 +2248,7 @@ def spawnDaemon
     match ← daemonEnvironment controlFd with
     | .error error => pure (.error error)
     | .ok environment =>
-        match ← makeCStringVector arguments with
-        | .error error => pure (.error error)
-        | .ok argumentVector =>
-            let result ← do
-              match ← makeCStringVector environment with
-              | .error error => pure (.error error)
-              | .ok environmentVector =>
-                  let spawned ← spawnWithVectors arguments environment
-                    argumentVector environmentVector childControl guardControl controlFd
-                  Native.cstringVectorFree environmentVector
-                  pure spawned
-            Native.cstringVectorFree argumentVector
-            pure result
+        spawnWithEnvironment arguments environment childControl guardControl controlFd
 
 structure PollResult where
   readable : Bool
@@ -2267,17 +2278,20 @@ def pollOne (descriptor : Fd) (timeoutMilliseconds : UInt32) :
 Only report a reaped child. Even without WUNTRACED, waitpid may return a
 traced child's stop. Keep waiting through stops and continued notifications.
 -/
-def waitPidNoHang (pid : Pid) : IO (SysResult (Option WaitStatus)) := do
+def waitPidOnce (pid : Pid) (blocking : Bool) : IO (SysResult (Option WaitStatus)) := do
   if pid == 0 || !validCInt pid then
     pure (.error Errno.invalidArgument)
   else
-    match ← Native.waitpidRaw (Int32.ofNat pid.toNat) Constants.waitNoHang with
+    match ← Native.waitpidRaw (Int32.ofNat pid.toNat) (if blocking then 0 else Constants.waitNoHang) with
     | .error error => pure (.error error)
     | .ok (returned, status) =>
         if returned == 0 then pure (.ok none)
         else if returned != pid then pure (.error Errno.noChild)
         else if Native.waitStatusTerminatedRaw status then pure (.ok (some status))
         else pure (.ok none)
+
+def waitPidNoHang (pid : Pid) : IO (SysResult (Option WaitStatus)) :=
+  waitPidOnce pid false
 
 /-- Decode the portable wait-status layout and retain the guard's exit policy. -/
 def waitStatusExitCode (status : WaitStatus) : UInt32 :=
@@ -2332,11 +2346,6 @@ def execvp (arguments : Array String) : IO (SysResult Unit) := do
   if arguments.isEmpty || arguments[0]!.isEmpty || !validateCStringArray arguments then
     pure (.error Errno.invalidArgument)
   else
-    match ← makeCStringVector arguments with
-    | .error error => pure (.error error)
-    | .ok vector =>
-        let result ← Native.execvpRaw arguments[0]! vector arguments
-        Native.cstringVectorFree vector
-        pure result
+    Native.execvpRaw arguments[0]! arguments
 
 end ProcessGuard.Posix

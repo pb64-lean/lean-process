@@ -126,8 +126,8 @@ LEAN_EXPORT lean_obj_res lean_process_guard_linkat_raw(
     uint32_t flags
 );
 LEAN_EXPORT lean_obj_res lean_process_guard_fdopendir_raw(uint32_t descriptor);
-LEAN_EXPORT lean_obj_res lean_process_guard_readdir_raw(size_t directory);
-LEAN_EXPORT lean_obj_res lean_process_guard_closedir_raw(size_t directory);
+LEAN_EXPORT lean_obj_res lean_process_guard_readdir_raw(b_lean_obj_arg directory);
+LEAN_EXPORT lean_obj_res lean_process_guard_closedir_raw(b_lean_obj_arg directory);
 
 LEAN_EXPORT lean_obj_res lean_process_guard_socketpair_raw(
     uint32_t domain,
@@ -154,60 +154,50 @@ LEAN_EXPORT lean_obj_res lean_process_guard_poll_raw(
 LEAN_EXPORT lean_obj_res lean_process_guard_waitpid_raw(uint32_t pid, uint32_t options);
 LEAN_EXPORT uint8_t lean_process_guard_wait_status_terminated_raw(uint32_t status);
 
-LEAN_EXPORT lean_obj_res lean_process_guard_cstring_vector_alloc(size_t count);
-LEAN_EXPORT lean_obj_res lean_process_guard_cstring_vector_set(
-    size_t vector,
-    size_t index,
-    b_lean_obj_arg value
-);
-LEAN_EXPORT lean_obj_res lean_process_guard_native_free(size_t handle);
-
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_file_actions_init(void);
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_file_actions_addclose(
-    size_t actions,
+    b_lean_obj_arg actions,
     uint32_t descriptor
 );
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_file_actions_adddup2(
-    size_t actions,
+    b_lean_obj_arg actions,
     uint32_t descriptor,
     uint32_t new_descriptor
 );
-LEAN_EXPORT lean_obj_res lean_process_guard_spawn_file_actions_destroy(size_t actions);
+LEAN_EXPORT lean_obj_res lean_process_guard_spawn_file_actions_destroy(b_lean_obj_arg actions);
 
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_init(void);
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_setpgroup(
-    size_t attributes,
+    b_lean_obj_arg attributes,
     uint32_t group
 );
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_setsigdefault(
-    size_t attributes,
-    size_t signal_set
+    b_lean_obj_arg attributes,
+    b_lean_obj_arg signal_set
 );
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_setflags(
-    size_t attributes,
+    b_lean_obj_arg attributes,
     uint32_t flags
 );
-LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_destroy(size_t attributes);
+LEAN_EXPORT lean_obj_res lean_process_guard_spawn_attributes_destroy(b_lean_obj_arg attributes);
 
 LEAN_EXPORT lean_obj_res lean_process_guard_signal_set_init(void);
-LEAN_EXPORT lean_obj_res lean_process_guard_signal_set_empty(size_t signal_set);
+LEAN_EXPORT lean_obj_res lean_process_guard_signal_set_empty(b_lean_obj_arg signal_set);
 LEAN_EXPORT lean_obj_res lean_process_guard_signal_set_add(
-    size_t signal_set,
+    b_lean_obj_arg signal_set,
     uint32_t signal
 );
+LEAN_EXPORT lean_obj_res lean_process_guard_signal_set_destroy(b_lean_obj_arg signal_set);
 LEAN_EXPORT lean_obj_res lean_process_guard_posix_spawnp_raw(
     b_lean_obj_arg file,
-    size_t actions,
-    size_t attributes,
-    size_t arguments,
-    size_t environment,
-    b_lean_obj_arg borrowed_arguments,
-    b_lean_obj_arg borrowed_environment
+    b_lean_obj_arg actions,
+    b_lean_obj_arg attributes,
+    b_lean_obj_arg arguments,
+    b_lean_obj_arg environment
 );
 LEAN_EXPORT lean_obj_res lean_process_guard_execvp_raw(
     b_lean_obj_arg file,
-    size_t arguments,
-    b_lean_obj_arg borrowed_arguments
+    b_lean_obj_arg arguments
 );
 
 #ifdef __cplusplus

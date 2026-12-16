@@ -419,7 +419,7 @@ private theorem wait_preserves (base : MonadSemantics BaseIO world) (io : MonadS
     (errors : ExceptionBoundary IO io) (observe : world → value) (native : AmbientNative base io errors observe)
     (pid : Pid) (before after : world) (result : SysResult (Option WaitStatus))
     (execution : io.execute (Posix.waitPidNoHang pid) before result after) : observe after = observe before := by
-  unfold Posix.waitPidNoHang at execution
+  unfold Posix.waitPidNoHang Posix.waitPidOnce at execution
   split at execution
   · cases (io.pure_inv execution).2; rfl
   · obtain ⟨waitedAt, waited, waiting, continued⟩ := io.bind_inv execution
@@ -490,7 +490,7 @@ private theorem close_preserves (base : MonadSemantics BaseIO world) (io : Monad
 private theorem lease_contents_preserves (base : MonadSemantics BaseIO world) (io : MonadSemantics IO world)
     (runtime : Machine.LoopBoundary io) (errors : ExceptionBoundary IO io)
     (observe : world → value) (native : AmbientNative base io errors observe)
-    (stream : NativeHandle) (before after : world) (result : OperationLeaseState)
+    (stream : DirectoryStream) (before after : world) (result : OperationLeaseState)
     (execution : io.execute (Posix.operationLeaseContents stream) before result after) : observe after = observe before := by
   obtain ⟨readAt, returned, read, projected⟩ := io.bind_inv execution
   cases (io.pure_inv projected).2

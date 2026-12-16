@@ -40,13 +40,7 @@ structure NativePrefixBoundary (names : ResourceNames) (io : MonadSemantics IO S
   lift_inv : ∀ {α : Type} {action : IO α} {before after},
     partialAtomic.progress (liftM action) before after → partialIO.progress action before after
   transfer : ∀ original, partialIO.Frames FailureFrame (StdinEffects.invoke closeWriteHandle (.take original))
-  close : ∀ flush stdin, partialIO.Frames FailureFrame
-    (StdinEffects.invoke (StdinEffects.closeEndpoint closeHandle flush) (.close stdin))
-
-theorem NativePrefixBoundary.flushCloseFrame
-    (native : NativePrefixBoundary names io atomic partialIO partialAtomic released closeHandle) :
-    FlushCloseFrame io closeHandle :=
-  fun {stdin} {_} {_} {_} ran => native.close true stdin _ _ (partialIO.returned ran)
+  close : ∀ stdin, partialIO.Frames FailureFrame (StdinEffects.invoke closeHandle (.close stdin))
 
 theorem take_prefix_frame (io : MonadSemantics IO State) (partialIO : PrefixSemantics IO io)
     (native : ∀ original, partialIO.Frames FailureFrame (StdinEffects.invoke closeWriteHandle (.take original)))
@@ -88,8 +82,8 @@ theorem invoke_prefix_refines (names : ResourceNames) (io : MonadSemantics IO St
   | publish release => exact native.publish progressed
   | retain child => exact native.retain progressed
   | take child => exact .inl (take_prefix_frame io partialIO native.transfer child before after (native.lift_inv progressed))
-  | close flush child stdin transferred =>
-    exact .inl (close_prefix_frame io partialIO _ (native.close flush) child stdin transferred
+  | close child stdin transferred =>
+    exact .inl (close_prefix_frame io partialIO _ native.close child stdin transferred
       before after (native.lift_inv progressed))
 
 theorem program_prefix_preserves (names : ResourceNames) (pid : UInt32) (identity lease : Nat)
@@ -147,8 +141,7 @@ theorem release_source_prefix_preserves (names : ResourceNames) (pid : UInt32) (
     exact program_prefix_preserves names pid identity lease atomic partialAtomic (StdinEffects.releaseProgram action)
       (StdinEffects.invokeRelease released closeHandle)
       (fun operation first last result executed =>
-        invoke_refines names io atomic released closeHandle native operation first last result
-          (fun _ => prefixNative.flushCloseFrame) executed)
+        invoke_refines names io atomic released closeHandle native operation first last result executed)
       (fun operation first last ran => invoke_prefix_refines names io atomic partialIO partialAtomic released closeHandle prefixNative operation first last ran)
       (fun first last trace result valid ran observed => (release_refines names pid identity lease action first last trace result valid ran observed).1)
       (fun operation first last trace valid invoked observed => release_prefix_preserves names pid identity lease action first last trace operation valid invoked observed)
@@ -175,8 +168,7 @@ theorem close_input_source_prefix_preserves (names : ResourceNames) (pid : UInt3
     exact program_prefix_preserves names pid identity lease atomic partialAtomic (StdinEffects.closeInputProgram action)
       (StdinEffects.invokeRelease released closeHandle)
       (fun operation first last result executed =>
-        invoke_refines names io atomic released closeHandle native operation first last result
-          (fun _ => prefixNative.flushCloseFrame) executed)
+        invoke_refines names io atomic released closeHandle native operation first last result executed)
       (fun operation first last ran => invoke_prefix_refines names io atomic partialIO partialAtomic released closeHandle prefixNative operation first last ran)
       (fun first last trace result valid ran observed => (close_input_refines names pid identity lease action first last trace result valid ran observed).1)
       (fun operation first last trace valid invoked observed => close_input_prefix_preserves names pid identity lease action first last trace operation valid invoked observed)
@@ -348,7 +340,6 @@ theorem control_from_source (names : ResourceNames)
     (leave : ∀ before after, locking.leave children before after → ResourceAdvance [] before after) :
     ControlInvariant names io childIO atomic locking child.pid (names.child child) (names.stdin child) children released closeHandle := {
   native := native
-  flush := prefixNative.flushCloseFrame
   owned := fun state contents access => run_from_publication names childIO atomic partialIO partialAtomic exceptions catching
     released closeHandle native prefixNative child published state
     (sources.acquired initialized (closedSource state contents access) contents access)
