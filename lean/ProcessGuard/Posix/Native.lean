@@ -62,6 +62,10 @@ opaque pidfdOpenRaw (pid flags : UInt32) : IO (SysResult Fd)
 opaque pidfdSendSignalRaw
     (descriptor : Fd) (signal : Int32) (flags : UInt32) : IO (SysResult Unit)
 
+/-- Observe a child exit without releasing its PID or consuming its wait right. -/
+@[extern "lean_process_guard_observe_child_exit_raw"]
+opaque observeChildExitRaw (pid : UInt32) : IO (SysResult Unit)
+
 @[extern "lean_process_guard_close_raw"]
 opaque closeRaw (descriptor : Fd) : IO (SysResult Unit)
 
@@ -80,6 +84,10 @@ opaque readRaw (descriptor : Fd) (maximumBytes : UInt32) : IO (SysResult ByteArr
 opaque handleReadSomeRaw
     (handle : @& IO.FS.Handle) (maximumBytes : UInt32) :
     IO (SysResult ByteArray)
+
+/-- Borrow the FILE while duplicating its descriptor with close-on-exec. -/
+@[extern "lean_process_guard_handle_duplicate_raw"]
+opaque handleDuplicateRaw (handle : @& IO.FS.Handle) : IO (SysResult Fd)
 
 @[extern "lean_process_guard_handle_dup_raw"]
 private opaque handleDupRaw
@@ -227,7 +235,7 @@ opaque closedirRaw (directory : @& DirectoryStream) : IO (SysResult Unit)
 opaque socketPairRaw
     (domain type protocol : Int32) : IO (SysResult (Fd × Fd))
 
-/-- Integer commands only: F_GETFD, F_SETFD, F_DUPFD_CLOEXEC. -/
+/-- Integer commands only: F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_DUPFD_CLOEXEC. -/
 @[extern "lean_process_guard_fcntl_raw"]
 private opaque fcntlRaw
     (descriptor : Fd) (command argument : Int32) : IO (SysResult Int32)

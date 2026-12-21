@@ -41,6 +41,7 @@ LEAN_EXPORT lean_obj_res lean_process_guard_pidfd_send_signal_raw(
     uint32_t flags
 );
 
+LEAN_EXPORT lean_obj_res lean_process_guard_observe_child_exit_raw(uint32_t pid);
 LEAN_EXPORT lean_obj_res lean_process_guard_close_raw(uint32_t descriptor);
 LEAN_EXPORT lean_obj_res lean_process_guard_lseek_raw(
     uint32_t descriptor,
@@ -59,6 +60,7 @@ LEAN_EXPORT lean_obj_res lean_process_guard_handle_read_some_raw(
     b_lean_obj_arg handle,
     uint32_t maximum_bytes
 );
+LEAN_EXPORT lean_obj_res lean_process_guard_handle_duplicate_raw(b_lean_obj_arg handle);
 LEAN_EXPORT lean_obj_res lean_process_guard_handle_dup_raw(
     b_lean_obj_arg handle,
     uint32_t replacement

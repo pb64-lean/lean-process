@@ -139,3 +139,16 @@ py_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
 )
+
+lean_test(
+    name = "posix_supervision_test",
+    srcs = ["PosixSupervision.lean"],
+    deps = ["//lean/ProcessGuard/Posix:bindings"],
+    data = ["//lean/native:posix_extern_abi_compile"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)

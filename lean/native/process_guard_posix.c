@@ -293,6 +293,14 @@ LEAN_EXPORT lean_obj_res lean_process_guard_pidfd_send_signal_raw(
 #endif
 }
 
+/* WNOWAIT keeps a child PID reserved until the supervisor has sent its last signal. */
+LEAN_EXPORT lean_obj_res lean_process_guard_observe_child_exit_raw(uint32_t pid) {
+    siginfo_t information;
+    memset(&information, 0, sizeof(information));
+    int result = waitid(P_PID, (id_t)pid, &information, WEXITED | WNOWAIT);
+    return result == -1 ? raw_sys_error(errno) : raw_sys_ok_unit();
+}
+
 LEAN_EXPORT lean_obj_res lean_process_guard_close_raw(uint32_t descriptor) {
     int result = close((int32_t)descriptor);
     return result == -1 ? raw_sys_error(errno) : raw_sys_ok_unit();
@@ -365,6 +373,19 @@ LEAN_EXPORT lean_obj_res lean_process_guard_handle_read_some_raw(
 }
 
 /* Replace the descriptor owned by the borrowed FILE in one operation. */
+/* No buffered FILE operation may race this borrowed descriptor duplication. */
+LEAN_EXPORT lean_obj_res lean_process_guard_handle_duplicate_raw(b_lean_obj_arg handle) {
+    FILE *stream = (FILE *)lean_get_external_data(handle);
+    int descriptor = fileno(stream);
+    if (descriptor == -1) {
+        return raw_sys_error(errno);
+    }
+    int result = fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
+    return result == -1
+        ? raw_sys_error(errno)
+        : raw_sys_ok(lean_box_uint32((uint32_t)result));
+}
+
 LEAN_EXPORT lean_obj_res lean_process_guard_handle_dup_raw(
     b_lean_obj_arg handle,
     uint32_t replacement
@@ -798,7 +819,8 @@ LEAN_EXPORT lean_obj_res lean_process_guard_fcntl_raw(
     uint32_t argument
 ) {
     /* Other commands may interpret the variadic argument as a pointer. */
-    if (command != F_GETFD && command != F_SETFD && command != F_DUPFD_CLOEXEC) {
+    if (command != F_GETFD && command != F_SETFD &&
+        command != F_GETFL && command != F_SETFL && command != F_DUPFD_CLOEXEC) {
         return raw_sys_error(EINVAL);
     }
     int result = fcntl(
@@ -866,7 +888,8 @@ LEAN_EXPORT lean_obj_res lean_process_guard_waitpid_raw(uint32_t pid, uint32_t o
 }
 
 LEAN_EXPORT uint8_t lean_process_guard_wait_status_terminated_raw(uint32_t status) {
-    return WIFEXITED((int)status) || WIFSIGNALED((int)status);
+    int wait_status = (int)status;
+    return WIFEXITED(wait_status) || WIFSIGNALED(wait_status);
 }
 
 LEAN_EXPORT lean_obj_res lean_process_guard_spawn_file_actions_init(void) {
