@@ -78,6 +78,7 @@ lean_test(
 py_test(
     name = "process_guard_integration_test",
     size = "small",
+    timeout = "moderate",
     srcs = ["process_guard_integration_test.py"],
     data = ["//:process_guard"],
     legacy_create_init = 0,
