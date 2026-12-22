@@ -68,6 +68,8 @@ theorem response_bound_is_exact :
 theorem malformed_errno_is_not_a_definitive_rejection :
     isUnexpected (parseResponseBytes "ERROR 0\n".toUTF8) = true ∧
     isUnexpected (parseResponseBytes "ERROR 028\n".toUTF8) = true ∧
+    isUnexpected (parseResponseBytes "ERROR +28\n".toUTF8) = true ∧
+    isUnexpected (parseResponseBytes "ERROR 2_8\n".toUTF8) = true ∧
     isUnexpected (parseResponseBytes "ERROR 2147483648\n".toUTF8) = true := by
   native_decide
 

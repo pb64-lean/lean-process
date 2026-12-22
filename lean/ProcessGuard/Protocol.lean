@@ -1,5 +1,7 @@
 module
 
+import CommonUtils.Bytes.Search
+import CommonUtils.Digits.Core
 public import ProcessGuard.Options
 
 public section
@@ -89,28 +91,17 @@ def parseProcessGroupId (text : String) : Except ProtocolError ProcessGroupId :=
   | none => .error .invalidProcessGroup
 
 def parseRegistrationToken (text : String) : Except ProtocolError RegistrationToken := do
-  let bytes := text.toUTF8
-  let canonicalDecimal :=
-    !bytes.isEmpty && bytes[0]? != some 48 &&
-      bytes.data.all fun byte => 48 ≤ byte.toNat && byte.toNat ≤ 57
-  if !canonicalDecimal then
-    .error .invalidRequest
-  let value ← match parseBoundedNat text 1 intMax with
-    | some value => pure value
-    | none => .error .invalidRequest
-  match RegistrationToken.ofNat? value with
-  | some token => pure token
-  | none => .error .invalidRequest
-
-private def containsNul (line : String) : Bool :=
-  line.toList.any (· = Char.ofNat 0)
+  if text.startsWith "0" then throw .invalidRequest
+  let some token := (CommonUtils.Digits.parseNat? text).bind RegistrationToken.ofNat?
+    | throw .invalidRequest
+  pure token
 
 private def afterAsciiPrefix (line leading : String) : String :=
   String.ofList (line.toList.drop leading.length)
 
 /-- Parse one line after framing has removed LF and an optional preceding CR. -/
 def parseRequest (line : String) : Except ProtocolError Request := do
-  if containsNul line then
+  if (CommonUtils.Bytes.findByte? line.toUTF8 0).isSome then
     .error .embeddedNul
   else if line = "PING" then
     pure .ping
@@ -135,7 +126,7 @@ def parseRequest (line : String) : Except ProtocolError Request := do
     .error .invalidRequest
 
 def parseRequestBytes (line : ByteArray) : Except ProtocolError Request := do
-  if line.findIdx? (· = 0) |>.isSome then
+  if (CommonUtils.Bytes.findByte? line 0).isSome then
     .error .embeddedNul
   else
     match String.fromUTF8? line with

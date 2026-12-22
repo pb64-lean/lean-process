@@ -1141,7 +1141,14 @@ lean_library(
 lean_library(
     name = "managed",
     srcs = ["Managed.lean"],
-    deps = [":guard_registration", ":managed_model", "//lean/ProcessGuard:runtime"],
+    deps = [
+        ":guard_registration",
+        ":managed_model",
+        "//lean/ProcessGuard:runtime",
+        "@lean_common_utils//lean/CommonUtils/Bytes:search",
+        "@lean_common_utils//lean/CommonUtils/Codecs:hex",
+        "@lean_common_utils//lean/CommonUtils/Digits:core",
+    ],
     strip_module_prefix = "lean",
     target_compatible_with = select({
         "//:linux": [],
@@ -1155,7 +1162,7 @@ lean_assurance_test(
     deps = [":gate_startup_source", ":gate_pipe_original_source", ":gate_pipe_publication_source", ":gate_pipe_recovery_source", ":gate_workload_source", ":session_buffer_bounds", ":gate_readiness_context", ":gate_session_context", ":session_registration_seed", ":session_requests_source", ":completion_session_source", ":retained_session_source", ":gate_session_source", ":session_selected_receive", ":session_observation_suffix", ":session_observed_position", ":session_chosen_completion", ":session_observation_order", ":session_registration_completion", ":root_prepublication_source", ":gate_registration_source", ":session_fixed_admission", ":session_tree_dispatch", ":session_iteration_unique", ":session_tree_origins", ":session_journal_frontier", ":session_lookup_source", ":session_registration_source", ":session_request_source", ":session_completed_response", ":session_response_payload", ":session_completed_registration", ":session_completed_anchor", ":session_admission_seed", ":invocation_loop_source", ":session_completed_receive", ":session_completed_frames", ":session_completed_bounds", ":session_transport_source", ":session_admission_anchor", ":session_position_bounds", ":session_initialized_source", ":session_physical_chronology", ":session_anchor_extension", ":invocation_tree_source", ":session_channel_context", ":shutdown_signal_source", ":machine_journal_source", ":session_server_stack", ":retained_ownership_source", ":retained_custody_source", ":frame_direct_source", ":group_signal_source", ":gate_admission_source", ":locked_borrow_source", ":registration_return_source", ":lease_lifetime_source", ":gate_custody_source", ":completion_ownership_source", ":retained_release_source", ":session_request_stream", ":session_client_cuts", ":abort_cache_source", ":abort_retirement_source", ":session_server_journal", ":session_read_bounds", ":custody_transport", ":gate_transport_source", ":cached_release_source", ":session_server_output", ":session_chronology", ":session_task_order", ":root_gate_source", ":root_reaping_source", ":gate_lease_source", ":gate_pipe_source", ":session_stream_laws", ":session_native_entry", ":containment_callback_source", ":root_startup_source", ":worker_reference_source", ":retained_control_source", ":source_entry", ":session_server_cursor", ":session_client_history", ":session_epoch_journal", ":root_admission_source", ":retained_completion_source", ":gate_request_source", ":session_residual", ":local_control_source", ":publication_caller_source", ":session_client_cursor", ":confirmation_source", ":gate_delivery_source", ":committed_release_source", ":frame_response_source", ":completion_root_source", ":release_root_source", ":directory_cache_source", ":release_source_retirement", ":control_source_lease", ":gate_prefix_source", ":launch_prefix_source", ":release_cache_source", ":root_cache_source", ":session_source", ":control_lease", ":registry_lease", ":control_retention", ":supervisor_retention", ":managed", ":ownership_refinement", ":settlement_refinement", ":channel_refinement", ":channel_epoch_refinement", ":control_observation", ":supervisor_source", ":child_host_ownership", ":registry_retention_refinement", ":registration_epoch_refinement", ":child_retirement_refinement", ":completion_source", ":readiness_refinement", ":launch_resources_refinement", ":startup_resources_refinement", "//lean/ProcessGuard:runtime", ":memory_resources_refinement", ":wire_prefix_resources", ":registration_prefix_resources", ":containment_resources"],
     policy_mode = "exact",
     module_prefixes = ["Process", "ProcessGuard"],
-    unaudited_module_prefixes = [],
+    unaudited_module_prefixes = ["CommonUtils"],
     principal_theorems = [
         "Process.SessionPositionBounds.request_body_precedes_dispatch",
         "Process.SessionPositionBounds.writer_precedes_client_return",

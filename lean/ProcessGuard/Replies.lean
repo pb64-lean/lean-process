@@ -1,5 +1,7 @@
 module
 
+import CommonUtils.Bytes.Search
+import CommonUtils.Digits.Core
 public import ProcessGuard.Posix
 public import ProcessGuard.Protocol
 public import Process.Effect
@@ -92,25 +94,16 @@ deriving BEq, DecidableEq, Repr
 private def afterAsciiPrefix (line leading : String) : String :=
   String.ofList (line.toList.drop leading.length)
 
-private def isAsciiDigit (character : Char) : Bool :=
-  let value := character.toNat
-  48 ≤ value && value ≤ 57
-
-private def isNonzeroAsciiDigit (character : Char) : Bool :=
-  let value := character.toNat
-  49 ≤ value && value ≤ 57
-
 /-- Parse `ERROR` followed by a positive decimal errno within signed-int range. -/
 private def parseErrorNumber (text : String) : Option Errno := do
-  let first :: rest := text.toList | none
-  guard (isNonzeroAsciiDigit first && rest.all isAsciiDigit)
-  let value ← text.toNat?
+  guard (!text.startsWith "0")
+  let value ← CommonUtils.Digits.parseNat? text
   guard (value ≤ ProcessGuard.intMax)
   pure (UInt32.ofNat value)
 
 /-- Parse a complete response after framing removed LF and one optional final CR. -/
 def parseResponseLine (bytes : ByteArray) : Except ResponseError Reply := do
-  if bytes.findIdx? (· = 0) |>.isSome then
+  if (CommonUtils.Bytes.findByte? bytes 0).isSome then
     .error .embeddedNul
   else
     let line ← match String.fromUTF8? bytes with

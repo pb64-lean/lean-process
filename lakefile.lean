@@ -6,6 +6,9 @@ package «lean-process» where
   description := "Managed Linux processes and pidfd-backed guard ownership"
   license := "Apache-2.0"
 
+require «lean-common-utils» from git
+  "https://github.com/pb64-lean/lean-common-utils.git" @ "1127e3438dcabe2920224714008a75466d5ea123"
+
 @[default_target]
 lean_lib «Process» where
   srcDir := "lean"

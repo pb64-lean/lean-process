@@ -1,5 +1,6 @@
 module
 
+import CommonUtils.Digits.Core
 public import ProcessGuard.Model
 
 public section
@@ -22,11 +23,6 @@ def usage (program : String) : InvocationMode → String
       "usage: " ++ program ++
       " child-host --ready-file PATH [--startup-timeout-ms N]" ++
       " -- command [args...]\n"
-
-private def isAsciiWhitespace (character : Char) : Bool :=
-  match character.toNat with
-  | 9 | 10 | 11 | 12 | 13 | 32 => true
-  | _ => false
 
 private def applyBounds
     (minimum maximum : Nat) (candidate : Option Nat) : Option Nat :=
@@ -57,7 +53,7 @@ def parseBoundedNat (text : String) (minimum maximum : Nat) : Option Nat :=
   if maximum < minimum then
     none
   else
-    let characters := text.toList.dropWhile isAsciiWhitespace
+    let characters := text.toList.dropWhile CommonUtils.Digits.isAsciiSpace
     let (negative, digits) :=
       match characters with
       | '+' :: rest => (false, rest)

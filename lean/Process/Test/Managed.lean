@@ -429,6 +429,16 @@ def testReadyParserEdges : IO Unit := do
   match parseReadyPayload "READY 1 41\n".toUTF8 41 with
   | .ok () => pure ()
   | .error error => fail s!"valid ready payload was rejected: {repr error}"
+  match parseReadyPayload "READY 1 0041\n".toUTF8 41 with
+  | .ok () => pure ()
+  | .error error => fail s!"zero-padded ready PID was rejected: {repr error}"
+  for digits in ["", "+41", " 41", "4_1", "4294967296"] do
+    match parseReadyPayload s!"READY 1 {digits}\n".toUTF8 41 with
+    | .error (.malformedReady _) => pure ()
+    | _ => fail s!"invalid ready PID parsed as a UInt32: {repr digits}"
+  match parseReadyPayload "READY 2 41\n".toUTF8 41 with
+  | .error (.malformedReady _) => pure ()
+  | _ => fail "wrong ready protocol version was accepted"
   match parseReadyPayload "READY 1 42\n".toUTF8 41 with
   | .error (.readyPidMismatch 41 42) => pure ()
   | _ => fail "wrong ready PID was accepted"
@@ -1712,9 +1722,11 @@ def testRetainedLaunchRemovesOrphanReadyTemporary : IO Unit := do
   expect (← marker.pathExists)
     "orphan-ready child did not prove temporary creation"
   let createdTemporary ← IO.FS.readFile marker
-  expect (createdTemporary.startsWith (runtime.toString ++ "/.child-host-") &&
-      createdTemporary.endsWith ".ready.tmp")
-    "orphan-ready child marker did not identify its managed temporary"
+  let some nonce := (createdTemporary.dropPrefix? (runtime.toString ++ "/.child-host-")).bind
+      (·.dropSuffix? ".ready.tmp")
+    | fail "orphan-ready child marker did not identify its managed temporary"
+  expect (nonce.utf8ByteSize == 32 && nonce.all (fun c : Char => "0123456789abcdef".contains c))
+    "ready filename must contain 32 lowercase hex digits"
   expect (!(← (System.FilePath.mk createdTemporary).pathExists))
     "retained launch cleanup left the exact temporary proven by the child marker"
   let entries ← runtime.readDir

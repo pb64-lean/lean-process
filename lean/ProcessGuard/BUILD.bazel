@@ -12,6 +12,10 @@ lean_library(
         "Registry.lean",
         "SupervisorInvariants.lean",
     ],
+    deps = [
+        "@lean_common_utils//lean/CommonUtils/Bytes:search",
+        "@lean_common_utils//lean/CommonUtils/Digits:core",
+    ],
     strip_module_prefix = "lean",
 )
 
@@ -33,6 +37,8 @@ lean_library(
         ":core",
         "//lean/Process:effect",
         "//lean/ProcessGuard/Posix:bindings",
+        "@lean_common_utils//lean/CommonUtils/Bytes:search",
+        "@lean_common_utils//lean/CommonUtils/Digits:core",
     ],
     strip_module_prefix = "lean",
     target_compatible_with = select({

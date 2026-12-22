@@ -1,5 +1,6 @@
 module
 
+import CommonUtils.Bytes.Search
 public import ProcessGuard.Constants
 public import ProcessGuard.Posix.Constants
 public import ProcessGuard.Posix.Native
@@ -57,10 +58,8 @@ private def validateFd (descriptor : Fd) : SysResult Unit :=
 private def validatePid (pid : Pid) : SysResult Unit :=
   if validCInt pid then .ok () else .error Errno.invalidArgument
 
-private def containsNul (value : String) : Bool :=
-  value.toUTF8.data.any (fun byte => byte == 0)
-
-private def validCString (value : String) : Bool := !containsNul value
+private def validCString (value : String) : Bool :=
+  (CommonUtils.Bytes.findByte? value.toUTF8 0).isNone
 
 private def errnoOfIOError : IO.Error → Errno
   | .alreadyExists _ code _

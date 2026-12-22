@@ -1,5 +1,8 @@
 module
 
+import CommonUtils.Bytes.Search
+import CommonUtils.Codecs.Hex
+import CommonUtils.Digits.Core
 public import Process.Model.Managed
 import all Process.Model.Managed
 import all Process.Model.GuardedGroup
@@ -144,13 +147,13 @@ structure Result where
 deriving BEq, DecidableEq, Repr
 
 private def containsNul (value : String) : Bool :=
-  value.toUTF8.data.any (fun byte => byte == 0)
+  (CommonUtils.Bytes.findByte? value.toUTF8 0).isSome
 
 /-- Unicode whitespace and ASCII separator characters are not executable names. -/
 private def isCommandWhitespace (character : Char) : Bool :=
   let value := character.toNat
-  (value ≥ 0x09 && value ≤ 0x0d) ||
-    (value ≥ 0x1c && value ≤ 0x20) ||
+  CommonUtils.Digits.isAsciiSpace character ||
+    (value ≥ 0x1c && value ≤ 0x1f) ||
     value == 0x00a0 || value == 0x1680 ||
     (value ≥ 0x2000 && value ≤ 0x200a) ||
     value == 0x2028 || value == 0x2029 || value == 0x202f ||
@@ -212,26 +215,17 @@ def childHostArguments
   #["child-host", "--ready-file", readyPath.toString,
     "--startup-timeout-ms", toString startupTimeoutMs, "--"] ++ command
 
-private def parseDecimalPid (bytes : ByteArray) : Option UInt32 :=
-  if bytes.isEmpty then none else Id.run do
-    let mut value : Option Nat := some 0
-    for byte in bytes do
-      match value with
-      | none => pure ()
-      | some current =>
-          if byte < 48 || byte > 57 then
-            value := none
-          else
-            let next := current * 10 + (byte - 48).toNat
-            value := if next < UInt32.size then some next else none
-    value.map UInt32.ofNat
+private def parseDecimalPid (bytes : ByteArray) : Option UInt32 := do
+  let value ← CommonUtils.Digits.natOfDigitsFull (bytes.data.toList.map Char.ofUInt8)
+  guard (value < UInt32.size)
+  pure (UInt32.ofNat value)
 
 /-- Strict ASCII parser for exactly `READY 1 <decimal-pid>\n`. -/
 def parseReadyPayload (payload : ByteArray) (expectedPid : UInt32) : Except Error Unit := do
   if payload.size > maximumReadyBytes then
     throw (.malformedReady "ready payload exceeds 128 bytes")
   let header := "READY 1 ".toUTF8
-  if payload.size ≤ header.size || payload.extract 0 header.size != header then
+  if payload.size ≤ header.size || !CommonUtils.Bytes.startsWith payload header then
     throw (.malformedReady "ready payload has an invalid prefix")
   if payload[payload.size - 1]! != 10 then
     throw (.malformedReady "ready payload is not newline terminated")
@@ -269,17 +263,10 @@ theorem parseReadyPayload_exact (payload : ByteArray) (pid : UInt32)
             have same : observed = pid := by simpa using same
             subst observed
             have headerFields : "READY 1 ".toUTF8.size < payload.size ∧
-                (payload.extract 0 "READY 1 ".toUTF8.size != "READY 1 ".toUTF8) = false := by
+                CommonUtils.Bytes.startsWith payload "READY 1 ".toUTF8 = true := by
               simpa using header
-            have headerEqual : payload.extract 0 "READY 1 ".toUTF8.size = "READY 1 ".toUTF8 := by
-              apply ByteArray.ext
-              apply eq_of_beq
-              have equal := headerFields.2
-              change (!( (payload.extract 0 "READY 1 ".toUTF8.size).data ==
-                "READY 1 ".toUTF8.data)) = false at equal
-              simpa using equal
             exact ⟨Nat.le_of_not_gt bounded,
-              headerFields.1, headerEqual,
+              headerFields.1, (CommonUtils.Bytes.startsWith_iff.mp headerFields.2).2,
               by simpa using newline, parsed⟩
         · contradiction
 
@@ -339,7 +326,7 @@ private def canonicalOutput (name : String) (path : System.FilePath) : IO (Excep
     let absolute ← absoluteNormalized path
     match absolute.parent, absolute.fileName with
     | some parent, some fileName =>
-        if containsNul fileName || fileName.toUTF8.data.any (fun byte => byte == 47) then
+        if containsNul fileName || (CommonUtils.Bytes.findByte? fileName.toUTF8 47).isSome then
           pure (.error (.invalidPath name path.toString "log name is not one flat component"))
         else
           match ← noFollowDirectory s!"{name} parent" parent with
@@ -463,19 +450,10 @@ private def openLogs (spec : ValidatedSpec) : IO (Except Error OpenLogs) := do
           closeIgnoringError stdout
           pure (.error error)
 
-private def hexDigit (value : Nat) : Char :=
-  if value < 10 then Char.ofNat ('0'.toNat + value)
-  else Char.ofNat ('a'.toNat + value - 10)
-
-private def hexBytes (bytes : ByteArray) : String :=
-  String.join <| bytes.toList.map fun byte =>
-    String.singleton (hexDigit (byte.toNat / 16)) ++
-      String.singleton (hexDigit (byte.toNat % 16))
-
 private def freshReadyName : IO (Except Error String) := do
   match ← secureRandomBytes 16 with
   | .error error => pure (.error (.fileSystem "generate ready-file name" error))
-  | .ok bytes => pure (.ok s!".child-host-{hexBytes bytes}.ready")
+  | .ok bytes => pure (.ok s!".child-host-{CommonUtils.Codecs.Hex.encodeLower bytes}.ready")
 
 def ReadyNameEffects.Generated (semantics : Process.Effect.MonadSemantics IO world)
     (before : world) (name : String) (after : world) : Prop :=
